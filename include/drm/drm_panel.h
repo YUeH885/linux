@@ -94,6 +94,19 @@ struct drm_panel_funcs {
 	int (*enable)(struct drm_panel *panel);
 
 	/**
+	 * @first_frame:
+	 *
+	 * Called in process context after the first complete frame has reached
+	 * the panel following enable(). Command-mode panels may defer backlight
+	 * restoration until this callback. Requires explicit display-controller
+	 * support; neither a TE edge nor the start of transmission is sufficient.
+	 * The callback may sleep and send commands to the panel.
+	 *
+	 * This function is optional.
+	 */
+	int (*first_frame)(struct drm_panel *panel);
+
+	/**
 	 * @disable:
 	 *
 	 * Disable panel (turn off back light, etc.).
@@ -418,7 +431,18 @@ struct drm_bridge *devm_drm_panel_bridge_add_typed(struct device *dev,
 struct drm_bridge *drmm_panel_bridge_add(struct drm_device *drm,
 					 struct drm_panel *panel);
 struct drm_connector *drm_panel_bridge_connector(struct drm_bridge *bridge);
+bool drm_panel_bridge_needs_first_frame(struct drm_bridge *bridge);
+void drm_panel_bridge_notify_first_frame(struct drm_bridge *bridge);
 #else
+static inline bool drm_panel_bridge_needs_first_frame(struct drm_bridge *bridge)
+{
+	return false;
+}
+
+static inline void drm_panel_bridge_notify_first_frame(struct drm_bridge *bridge)
+{
+}
+
 static inline bool drm_bridge_is_panel(const struct drm_bridge *bridge)
 {
 	return false;
