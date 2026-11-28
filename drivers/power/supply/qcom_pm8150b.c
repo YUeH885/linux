@@ -778,7 +778,8 @@ static int pm8150b_usb_source(struct pm8150b_charger *chip, int *type,
 		*current_max_ua = PM8150B_USB_ICL_DCP_UA;
 	} else if (val & PM8150B_APSD_SDP) {
 		*type = POWER_SUPPLY_USB_TYPE_SDP;
-		*current_max_ua = PM8150B_USB_ICL_SDP_UA;
+		/* The gadget supplies the speed-specific limit for default Rp. */
+		*current_max_ua = PM8150B_USB_ICL_USB3_MAX_UA;
 	} else {
 		*type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		*current_max_ua = PM8150B_USB_ICL_UNKNOWN_UA;
