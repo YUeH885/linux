@@ -14885,6 +14885,7 @@ LG LM-G820N
 M:	Yuzu <yuzu23234@gmail.com>
 L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
+F:	Documentation/ABI/testing/sysfs-class-backlight-driver-sw43410
 F:	Documentation/devicetree/bindings/display/panel/lg,sw43410.yaml
 F:	Documentation/devicetree/bindings/input/touchscreen/lg,sw42000.yaml
 F:	arch/arm64/boot/dts/qcom/sm8150-lg-alphaplus.dts

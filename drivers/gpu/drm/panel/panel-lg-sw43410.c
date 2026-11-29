@@ -14,6 +14,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/string.h>
+#include <linux/thermal.h>
 
 #include <video/mipi_display.h>
 
@@ -40,6 +41,8 @@ struct sw43410_panel {
 	bool ready;
 	bool first_frame_received;
 	bool dim_enabled;
+	bool sunlight_enabled;
+	bool hbm_limited;
 	bool removing;
 	bool vddi_enabled;
 	bool vpnl_enabled;
@@ -290,6 +293,7 @@ static void sw43410_disable_locked(struct sw43410_panel *ctx)
 
 	lockdep_assert_held(&ctx->lock);
 	ctx->ready = false;
+	ctx->sunlight_enabled = false;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x0c, 0x30);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xca, 0x08, 0x88, 0x10, 0x0f);
@@ -512,6 +516,110 @@ static int sw43410_get_modes(struct drm_panel *panel,
 	return drm_connector_helper_get_modes_fixed(connector, &sw43410_mode);
 }
 
+static void sw43410_write_display_control(struct mipi_dsi_multi_context *dsi_ctx,
+					  bool dim_enabled, bool sunlight_enabled)
+{
+	u8 command[] = { 0x53, dim_enabled ? 0x4c : 0x0c,
+			 sunlight_enabled ? 0x00 : 0x30 };
+
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, command, sizeof(command));
+}
+
+static void sw43410_write_ace(struct mipi_dsi_multi_context *dsi_ctx, bool enable)
+{
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x55);
+	if (enable) {
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc1, 0xc0, 0x05, 0x00,
+					     0xc0, 0x05, 0x00, 0xc0, 0x05, 0x00);
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc2, 0x98,
+					     0xff, 0xf9, 0xf3, 0xee, 0xe8, 0xe3, 0xdd, 0xd8,
+					     0xd2, 0xcd, 0xc7, 0xc2, 0xbc, 0xb7, 0xb1, 0xac,
+					     0xa6, 0xa1, 0x9b, 0x96, 0x90, 0x8b, 0x85, 0x80,
+					     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc1, 0xff, 0x07, 0x00,
+					     0xff, 0x07, 0x00, 0xff, 0x07, 0x00);
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc2, 0xb8,
+					     0xa6, 0xa6, 0xa6, 0xa5, 0xa4, 0xa1, 0x9f, 0x9c,
+					     0x98, 0x94, 0x92, 0x8f, 0x8d, 0x8a, 0x88, 0x85,
+					     0x84, 0x83, 0x82, 0x81, 0x81, 0x80, 0x80, 0x80,
+					     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+	}
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0xca);
+}
+
+static int sw43410_set_sunlight_locked(struct sw43410_panel *ctx, bool enable)
+{
+	struct mipi_dsi_device *dsi = ctx->link;
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	u8 control[] = { 0x55, enable ? 0x17 : 0x16, 0x29, 0xc0 };
+
+	lockdep_assert_held(&ctx->lock);
+	if (ctx->sunlight_enabled == enable)
+		return 0;
+	if (!ctx->ready || !ctx->first_frame_received || !ctx->applied_brightness)
+		return -EAGAIN;
+	if (enable && ctx->hbm_limited)
+		return -EBUSY;
+
+	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/*
+	 * Load the factory ACE curve before selecting it, and deselect it
+	 * before restoring the default curve. Keep IRC compensation enabled
+	 * as in the factory SDR path.
+	 */
+	if (enable)
+		sw43410_write_ace(&dsi_ctx, true);
+	sw43410_write_display_control(&dsi_ctx, ctx->dim_enabled, enable);
+	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, control, sizeof(control));
+	if (!enable)
+		sw43410_write_ace(&dsi_ctx, false);
+	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	if (!dsi_ctx.accum_err)
+		ctx->sunlight_enabled = enable;
+	return dsi_ctx.accum_err;
+}
+
+static ssize_t sunlight_enhancement_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct sw43410_panel *ctx = dev_get_drvdata(dev);
+	bool enabled;
+
+	mutex_lock(&ctx->lock);
+	enabled = ctx->sunlight_enabled;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t sunlight_enhancement_store(struct device *dev,
+					  struct device_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct sw43410_panel *ctx = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&ctx->lock);
+	ret = sw43410_set_sunlight_locked(ctx, enable);
+	mutex_unlock(&ctx->lock);
+
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(sunlight_enhancement);
+
+static struct attribute *sw43410_attrs[] = {
+	&dev_attr_sunlight_enhancement.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sw43410);
+
 static int sw43410_backlight_update_status(struct backlight_device *backlight)
 {
 	struct sw43410_panel *ctx = bl_get_data(backlight);
@@ -527,14 +635,22 @@ static int sw43410_backlight_update_status(struct backlight_device *backlight)
 	if (!blank && !ctx->first_frame_received)
 		goto unlock;
 
+	if (blank && ctx->sunlight_enabled) {
+		ret = sw43410_set_sunlight_locked(ctx, false);
+		if (ret)
+			dev_warn(&dsi->dev, "Failed to restore default ACE settings: %d\n", ret);
+	}
+
 	brightness = backlight_get_brightness(backlight);
 	/* Stock MP blmap uses 7 for its lowest nonzero brightness indices. */
 	if (!blank)
 		brightness = max_t(u16, brightness, 7);
+	if (ctx->hbm_limited)
+		brightness = min_t(u16, brightness, 777);
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	/* Blanking must be immediate, rather than a hardware brightness ramp. */
 	if (blank && ctx->dim_enabled) {
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x0c, 0x30);
+		sw43410_write_display_control(&dsi_ctx, false, ctx->sunlight_enabled);
 		if (dsi_ctx.accum_err) {
 			ret = dsi_ctx.accum_err;
 			goto restore_mode;
@@ -547,7 +663,7 @@ static int sw43410_backlight_update_status(struct backlight_device *backlight)
 	ctx->applied_brightness = brightness;
 	if (!blank && !ctx->dim_enabled) {
 		/* Restore the initial target without a ramp, then enable BC DIM. */
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x4c, 0x30);
+		sw43410_write_display_control(&dsi_ctx, true, ctx->sunlight_enabled);
 		ret = dsi_ctx.accum_err;
 		if (!ret)
 			ctx->dim_enabled = true;
@@ -593,6 +709,52 @@ static const struct backlight_ops sw43410_backlight_ops = {
 	.get_brightness = sw43410_backlight_get_brightness,
 };
 
+static int sw43410_get_max_cooling_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	*state = 1;
+	return 0;
+}
+
+static int sw43410_get_cooling_state(struct thermal_cooling_device *cdev,
+				     unsigned long *state)
+{
+	struct sw43410_panel *ctx = cdev->devdata;
+
+	mutex_lock(&ctx->lock);
+	*state = ctx->hbm_limited;
+	mutex_unlock(&ctx->lock);
+
+	return 0;
+}
+
+static int sw43410_set_cooling_state(struct thermal_cooling_device *cdev,
+				     unsigned long state)
+{
+	struct sw43410_panel *ctx = cdev->devdata;
+	int ret;
+
+	if (state > 1)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	ctx->hbm_limited = state;
+	if (state && ctx->sunlight_enabled) {
+		ret = sw43410_set_sunlight_locked(ctx, false);
+		if (ret)
+			dev_warn(&ctx->link->dev, "Failed to disable ACE while hot: %d\n", ret);
+	}
+	mutex_unlock(&ctx->lock);
+
+	return backlight_update_status(ctx->base.backlight);
+}
+
+static const struct thermal_cooling_device_ops sw43410_cooling_ops = {
+	.get_max_state = sw43410_get_max_cooling_state,
+	.get_cur_state = sw43410_get_cooling_state,
+	.set_cur_state = sw43410_set_cooling_state,
+};
+
 static int sw43410_backlight_init(struct sw43410_panel *ctx)
 {
 	struct device *dev = &ctx->link->dev;
@@ -633,6 +795,7 @@ static int sw43410_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
 	struct sw43410_panel *ctx;
+	struct thermal_cooling_device *cdev;
 	int ret;
 
 	ctx = devm_drm_panel_alloc(dev, struct sw43410_panel, base,
@@ -666,6 +829,15 @@ static int sw43410_probe(struct mipi_dsi_device *dsi)
 	ret = sw43410_backlight_init(ctx);
 	if (ret < 0)
 		return ret;
+
+	if (IS_ENABLED(CONFIG_THERMAL_OF) &&
+	    of_property_present(dev->of_node, "#cooling-cells")) {
+		cdev = devm_thermal_of_cooling_device_register(dev, 0, "sw43410-hbm",
+							      ctx, &sw43410_cooling_ops);
+		if (IS_ERR(cdev))
+			return dev_err_probe(dev, PTR_ERR(cdev),
+					     "Failed to register cooling device\n");
+	}
 
 	drm_panel_add(&ctx->base);
 
@@ -718,6 +890,7 @@ static struct mipi_dsi_driver sw43410_driver = {
 	.driver = {
 		.name = "panel-lg-sw43410",
 		.of_match_table = sw43410_of_match,
+		.dev_groups = sw43410_groups,
 	},
 };
 module_mipi_dsi_driver(sw43410_driver);
