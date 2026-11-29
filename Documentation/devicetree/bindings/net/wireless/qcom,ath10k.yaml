@@ -101,6 +101,12 @@ properties:
 
   ieee80211-freq-limit: true
 
+  qcom,disable-vht160:
+    type: boolean
+    description:
+      Limit VHT operation to 80 MHz on boards that do not use 160 MHz
+      or 80+80 MHz operation.
+
   qcom,calibration-data:
     $ref: /schemas/types.yaml#/definitions/uint8-array
     description:
