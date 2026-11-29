@@ -348,10 +348,17 @@
 			thermal-sensors = <&pm8150_adc_tm 1>;
 
 			trips {
-				skin-trip {
-					temperature = <125000>;
+				display_hbm_trip: display-hbm-trip {
+					temperature = <43000>;
 					hysteresis = <1000>;
 					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&display_hbm_trip>;
+					cooling-device = <&display_panel 1 1>;
 				};
 			};
 		};
@@ -2188,6 +2195,7 @@
 		pinctrl-0 = <&panel_reset_active &mdp_vsync_default>;
 		pinctrl-1 = <&panel_reset_sleep &mdp_vsync_default>;
 		pinctrl-names = "default", "sleep";
+		#cooling-cells = <2>;
 
 		port {
 			panel_in: endpoint {
