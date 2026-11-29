@@ -2394,6 +2394,7 @@
 
 &wifi {
 	status = "okay";
+	qcom,disable-vht160;
 	qcom,mac-address-file = "ath10k/WCN3990/hw1.0/wlan_mac.bin";
 
 	vdd-0.8-cx-mx-supply = <&vdda_wcss_pll>;
