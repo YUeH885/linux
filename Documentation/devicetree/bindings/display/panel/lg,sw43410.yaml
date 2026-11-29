@@ -10,7 +10,7 @@ maintainers:
   - Yuzu <yuzu23234@gmail.com>
 
 description:
-  SW43410 是带 DSC 支持的 AMOLED 面板显示驱动 IC。
+  The SW43410 is an AMOLED display driver IC with DSC support.
 
 allOf:
   - $ref: panel-common.yaml#
@@ -26,6 +26,8 @@ properties:
   vddi-supply: true
   vpnl-supply: true
   reset-gpios: true
+  '#cooling-cells':
+    const: 2
 
 required:
   - compatible
