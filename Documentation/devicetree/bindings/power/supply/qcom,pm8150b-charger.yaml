@@ -68,6 +68,16 @@ properties:
 
   monitored-battery: true
 
+  nvmem-cells:
+    items:
+      - description:
+          Fuel gauge data containing eight little-endian 16-bit cycle
+          counters, a 16-bit learned capacity in mAh, a validity byte, and
+          a calibration marker.
+
+  nvmem-cell-names:
+    const: fg-health
+
   qcom,parallel-charger:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: power supply of the SMB1355 parallel charger
@@ -162,6 +172,10 @@ allOf:
         backlight: false
 
 additionalProperties: false
+
+dependencies:
+  nvmem-cells: [nvmem-cell-names]
+  nvmem-cell-names: [nvmem-cells]
 
 examples:
   - |
