@@ -25,6 +25,8 @@
 #include <linux/workqueue.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
 
+#include "idtp9222.h"
+
 struct pm8150b_board_thermal_trip {
 	int temperature_mc;
 	int clear_mc;
@@ -145,6 +147,7 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_CHGR_HARD_JEITA_THR	0x1098
 #define PM8150B_AICL_ICL_STATUS		0x1108
 #define PM8150B_DCDC_FSW_SEL		0x1150
+#define PM8150B_DCDC_DC_ICL_CFG		0x118c
 #define PM8150B_AICL_5V_THRESHOLD	0x1381
 #define PM8150B_AICL_CONT_THRESHOLD	0x1384
 #define PM8150B_POWER_PATH_STATUS	0x110b
@@ -162,6 +165,9 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_USB_ICL_OPTIONS		0x1366
 #define PM8150B_USB_ICL_CFG		0x1370
 #define PM8150B_USB_AICL_OPTIONS	0x1380
+#define PM8150B_DC_INT_RT_STS		0x1410
+#define PM8150B_DCIN_CMD_IL		0x1440
+#define PM8150B_DCIN_LOAD_CFG		0x1465
 #define PM8150B_MISC_DIE_TEMP_STATUS	0x1607
 #define PM8150B_WDOG_PET		0x1643
 #define PM8150B_AICL_CMD		0x1644
@@ -214,9 +220,16 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_RCHG_SAMPLE_MASK	GENMASK(3, 2)
 #define PM8150B_RERUN_AICL		BIT(0)
 #define PM8150B_USBIN_SUSPEND		BIT(0)
+#define PM8150B_DCIN_SUSPEND		BIT(0)
+#define PM8150B_DCIN_EN_OVERRIDE	BIT(1)
+#define PM8150B_DC_PLUGIN		BIT(4)
+#define PM8150B_DC_VASHDN		BIT(1)
+#define PM8150B_DC_REVERSE_VOLTAGE	0xe6
+#define PM8150B_DC_INPUT_MISS_POLL	BIT(5)
 #define PM8150B_BAT_TEMP_TOO_HOT	BIT(3)
 #define PM8150B_BAT_TEMP_TOO_COLD	BIT(2)
 #define PM8150B_USE_USBIN		BIT(4)
+#define PM8150B_USE_DCIN		BIT(3)
 #define PM8150B_USBIN_SUSPEND_STS	BIT(6)
 #define PM8150B_VALID_INPUT		BIT(0)
 #define PM8150B_BAT_TERMINAL_MISSING	BIT(5)
@@ -299,6 +312,16 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FV_STEP_UV		10000
 #define PM8150B_PARALLEL_FV_DELTA_UV	50000
 #define PM8150B_USB_ICL_STEP_UA		50000
+#define PM8150B_DC_ICL_STEP_UA		50000
+#define PM8150B_DC_ICL_MIN_UA		100000
+#define PM8150B_DC_ICL_RETRY_MS		5000
+#define PM8150B_DC_UV_STORM_MS		500
+#define PM8150B_DC_UV_STORM_COUNT	8
+#define PM8150B_DC_VASHDN_DELAY_MS	3000
+#define PM8150B_WIRELESS_HOT_DECIC	450
+#define PM8150B_WIRELESS_EPT_RETRY_MS	3000
+#define PM8150B_WIRELESS_CS100_SOC	247
+#define PM8150B_WIRELESS_FULL_ICL_UA	500000
 #define PM8150B_USB_ICL_UNKNOWN_UA	100000
 #define PM8150B_USB_ICL_USB3_MIN_UA	150000
 #define PM8150B_USB_ICL_SDP_INITIAL_UA	100000
@@ -349,11 +372,15 @@ struct pm8150b_policy_snapshot {
 	int battery_temp_decic;
 	int battery_voltage_uv;
 	int battery_capacity;
+	u8 battery_soc_raw;
 	int board_temperature_mc;
 	bool aicl_max_reached;
 	int phase;
 	bool present;
+	bool usb_present;
+	bool wireless;
 	bool online;
+	bool dc_vashdn;
 	bool battery_temp_limited;
 	bool battery_missing;
 	bool battery_overvoltage;
@@ -389,6 +416,9 @@ struct pm8150b_charger {
 	struct power_supply *battery;
 	struct power_supply *parallel;
 	struct power_supply *usb;
+	struct power_supply *wireless;
+	struct idtp9222 *receiver;
+	struct idtp9222_profile qi_profile;
 	struct fwnode_handle *typec_fwnode;
 	struct notifier_block psy_nb;
 	struct delayed_work policy_work;
@@ -398,24 +428,31 @@ struct pm8150b_charger {
 	int fg_mem_attn_irq;
 	/* Serialize ADC channel selection and reads. */
 	struct mutex adc_lock;
-	/* Serialize USB-C, PD, and PM8150B input limit updates. */
+	/* Serialize charging policy and all input limit updates. */
 	struct mutex usb_lock;
 	bool typec_online;
 	bool pd_active;
 	bool shutting_down;
 	bool input_present;
+	bool wireless_present;
+	bool wireless_reported_full;
+	unsigned long wireless_ept_after;
+	unsigned long dc_recover_after;
 	int aicl_5v_threshold_mv;
 	int aicl_cont_threshold_mv;
 	int default_aicl_5v_threshold_mv;
 	int default_aicl_cont_threshold_mv;
 	unsigned int usbin_uv_count;
 	ktime_t usbin_uv_last;
+	unsigned int dcin_uv_count;
+	ktime_t dcin_uv_last;
 	bool aicl_max_reached;
 	int typec_current_max_ua;
 	/* Gadget reset/configuration limits apply only while the source is SDP. */
 	int gadget_current_limit_ua;
 	bool gadget_current_limit_valid;
 	int applied_icl_ua;
+	int dc_icl_ua;
 	int applied_fcc_ua;
 	int applied_fv_uv;
 	int policy_fcc_ua;
@@ -424,6 +461,7 @@ struct pm8150b_charger {
 	int bvp_fcc_ua;
 	int parallel_percent;
 	unsigned long parallel_enable_after;
+	unsigned long dc_icl_next_step;
 	unsigned long bvp_next_step;
 	unsigned long taper_next_step;
 	int profile_fcc_ua;
@@ -868,7 +906,7 @@ unlock:
 	return ret;
 }
 
-static int pm8150b_fg_capacity(struct pm8150b_charger *chip, int *capacity)
+static int pm8150b_fg_capacity(struct pm8150b_charger *chip, int *capacity, u8 *soc_raw)
 {
 	u8 raw[2];
 	int i, ret;
@@ -886,6 +924,9 @@ static int pm8150b_fg_capacity(struct pm8150b_charger *chip, int *capacity)
 		ret = -EIO;
 		goto unlock;
 	}
+
+	if (soc_raw)
+		*soc_raw = raw[0];
 
 	if (raw[0] == 255)
 		*capacity = 100;
@@ -951,6 +992,48 @@ static int pm8150b_usb_online(struct pm8150b_charger *chip, int *online)
 			  (val & PM8150B_VALID_INPUT);
 
 	return ret;
+}
+
+static int pm8150b_dc_present(struct pm8150b_charger *chip, int *present)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(chip->regmap, PM8150B_DC_INT_RT_STS, &val);
+	if (!ret)
+		*present = !!(val & PM8150B_DC_PLUGIN);
+
+	return ret;
+}
+
+static int pm8150b_dc_online(struct pm8150b_charger *chip, int *online)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(chip->regmap, PM8150B_POWER_PATH_STATUS, &val);
+	if (!ret)
+		*online = (val & PM8150B_USE_DCIN) &&
+			  (val & PM8150B_VALID_INPUT);
+
+	return ret;
+}
+
+static int pm8150b_set_dc_input(struct pm8150b_charger *chip, bool suspend,
+				 int limit_ua)
+{
+	int ret;
+
+	if (!suspend) {
+		ret = regmap_write(chip->regmap, PM8150B_DCDC_DC_ICL_CFG,
+				   limit_ua / PM8150B_DC_ICL_STEP_UA);
+		if (ret)
+			return ret;
+	}
+
+	return regmap_update_bits(chip->regmap, PM8150B_DCIN_CMD_IL,
+				  PM8150B_DCIN_SUSPEND,
+				  suspend ? PM8150B_DCIN_SUSPEND : 0);
 }
 
 static int pm8150b_read_adc(struct pm8150b_charger *chip,
@@ -1427,15 +1510,17 @@ static int pm8150b_set_charging(struct pm8150b_charger *chip, bool enable)
 
 static void pm8150b_stop_charging(struct pm8150b_charger *chip)
 {
-	int main_ret, parallel_ret, input_ret;
+	int main_ret, parallel_ret, input_ret, dc_ret = 0;
 
 	main_ret = pm8150b_set_charging(chip, false);
 	parallel_ret = pm8150b_disable_parallel(chip);
 	input_ret = pm8150b_set_usb_icl(chip, PM8150B_USB_ICL_UNKNOWN_UA);
-	if (main_ret || parallel_ret || input_ret)
+	if (chip->receiver)
+		dc_ret = pm8150b_set_dc_input(chip, true, 0);
+	if (main_ret || parallel_ret || input_ret || dc_ret)
 		dev_err_ratelimited(chip->dev,
-			"Failed to stop charging: main=%d parallel=%d input=%d\n",
-			main_ret, parallel_ret, input_ret);
+			"Failed to stop charging: main=%d parallel=%d USB=%d DC=%d\n",
+			main_ret, parallel_ret, input_ret, dc_ret);
 }
 
 static void pm8150b_reset_taper(struct pm8150b_charger *chip)
@@ -1517,15 +1602,17 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 	int total_fcc_ua, total_icl_ua, fv_uv;
 	int ret;
 
-	/* Apply the resolved source limit before changing the input voltage. */
-	ret = pm8150b_set_usb_icl(chip, target->input_current_ua);
+	/* Apply the resolved USB source limit before changing its input voltage. */
+	ret = pm8150b_set_usb_icl(chip, s->wireless ? PM8150B_USB_ICL_UNKNOWN_UA :
+						    target->input_current_ua);
 	if (ret)
 		return ret;
-	if (chip->pd_active) {
+	if (chip->pd_active && !s->wireless) {
 		ret = pm8150b_set_pd_input_voltage(chip,
 						   chip->usb_voltage_max_uv);
 	} else {
-		ret = pm8150b_set_fsw(chip, PM8150B_USB_VOLTAGE_5V_UV);
+		ret = pm8150b_set_fsw(chip, s->wireless ? chip->qi_profile.voltage_uv :
+						       PM8150B_USB_VOLTAGE_5V_UV);
 		if (!ret)
 			ret = regmap_write(chip->regmap,
 					   PM8150B_USB_ADAPTER_ALLOW_OVERRIDE, 0);
@@ -1534,7 +1621,7 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 		return ret;
 	ret = regmap_update_bits(chip->regmap, PM8150B_USBIN_CMD_IL,
 				 PM8150B_USBIN_SUSPEND,
-				 target->suspend_input ? PM8150B_USBIN_SUSPEND : 0);
+				 target->suspend_input || s->wireless ? PM8150B_USBIN_SUSPEND : 0);
 	if (ret)
 		return ret;
 	if (target->disable_charging) {
@@ -1547,7 +1634,7 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 	total_icl_ua = target->input_current_ua;
 	fv_uv = target->fv_uv;
 
-	allow_parallel = allow_parallel && !target->disable_charging &&
+	allow_parallel = allow_parallel && !s->wireless && !target->disable_charging &&
 		!target->suspend_input && s->present && s->online &&
 		time_after_eq(jiffies, chip->parallel_enable_after) &&
 		(s->phase == PM8150B_FULLON_CHARGE ||
@@ -1676,13 +1763,94 @@ single:
 	ret = pm8150b_set_fv(chip, fv_uv);
 	if (ret)
 		return ret;
-	ret = pm8150b_set_usb_icl(chip, total_icl_ua);
-	if (!ret)
-		chip->policy_fcc_ua = total_fcc_ua;
-	if (ret)
-		return ret;
+	if (s->wireless) {
+		ret = pm8150b_set_dc_input(chip, target->suspend_input, total_icl_ua);
+		if (ret)
+			return ret;
+	}
+	chip->policy_fcc_ua = total_fcc_ua;
 	/* Program limits before reopening the charging gate. */
 	return pm8150b_set_charging(chip, !target->disable_charging);
+}
+
+static int pm8150b_read_wireless_input(struct pm8150b_charger *chip,
+				      struct pm8150b_policy_snapshot *s)
+{
+	struct idtp9222_profile profile;
+	unsigned int status;
+	int online, ret;
+	bool disable, hot, present;
+
+	ret = regmap_read(chip->regmap, PM8150B_DC_INT_RT_STS, &status);
+	if (ret)
+		return ret;
+	present = status & PM8150B_DC_PLUGIN;
+
+	disable = s->usb_present ||
+		  chip->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+	hot = !disable && present &&
+	      s->battery_temp_decic >= PM8150B_WIRELESS_HOT_DECIC;
+	if (hot) {
+		if (!chip->wireless_ept_after || time_after_eq(jiffies, chip->wireless_ept_after)) {
+			ret = idtp9222_end_overheat(chip->receiver);
+			if (ret)
+				dev_warn_ratelimited(chip->dev,
+						     "Failed to send Qi overheat notification: %d\n",
+						     ret);
+			chip->wireless_ept_after = jiffies +
+				msecs_to_jiffies(PM8150B_WIRELESS_EPT_RETRY_MS);
+		}
+	} else {
+		chip->wireless_ept_after = 0;
+	}
+
+	if (disable || hot || !present) {
+		ret = pm8150b_set_dc_input(chip, disable || hot, PM8150B_DC_ICL_MIN_UA);
+		if (ret)
+			return ret;
+		chip->qi_profile.current_ua = 0;
+		chip->wireless_reported_full = false;
+	}
+	ret = idtp9222_set_disabled(chip->receiver, disable);
+	if (ret || disable || hot)
+		return ret;
+	if (status == PM8150B_DC_REVERSE_VOLTAGE &&
+	    idtp9222_reverse_voltage(chip->receiver))
+		return regmap_set_bits(chip->regmap, PM8150B_DCIN_CMD_IL,
+				       PM8150B_DCIN_EN_OVERRIDE);
+	if (!present)
+		return 0;
+
+	ret = pm8150b_dc_online(chip, &online);
+	if (ret)
+		return ret;
+
+	if (online && !chip->qi_profile.current_ua) {
+		ret = idtp9222_configure(chip->receiver, &profile);
+		/* The Qi field can disappear before the DCIN status catches up. */
+		if (ret && ret != -ENXIO)
+			return ret;
+		if (!ret)
+			chip->qi_profile = profile;
+	}
+	if (s->battery_soc_raw < PM8150B_WIRELESS_CS100_SOC) {
+		chip->wireless_reported_full = false;
+	} else if (online && chip->qi_profile.current_ua &&
+		   !chip->wireless_reported_full) {
+		ret = idtp9222_report_full(chip->receiver);
+		if (!ret)
+			chip->wireless_reported_full = true;
+	}
+
+	s->present = true;
+	s->wireless = true;
+	s->online = online;
+	s->dc_vashdn = status & PM8150B_DC_VASHDN;
+	s->source_current_max_ua = chip->qi_profile.current_ua ?: PM8150B_DC_ICL_MIN_UA;
+	if (s->battery_soc_raw == U8_MAX)
+		s->source_current_max_ua = min(s->source_current_max_ua,
+					      PM8150B_WIRELESS_FULL_ICL_UA);
+	return 0;
 }
 
 static int pm8150b_read_policy_snapshot(struct pm8150b_charger *chip,
@@ -1695,6 +1863,7 @@ static int pm8150b_read_policy_snapshot(struct pm8150b_charger *chip,
 	ret = pm8150b_usb_present(chip, &present);
 	if (ret)
 		return ret;
+	s->usb_present = present;
 	s->present = present;
 	ret = pm8150b_usb_online(chip, &online);
 	if (ret)
@@ -1710,13 +1879,19 @@ static int pm8150b_read_policy_snapshot(struct pm8150b_charger *chip,
 	ret = pm8150b_fg_voltage(chip, &s->battery_voltage_uv);
 	if (ret)
 		return ret;
-	ret = pm8150b_fg_capacity(chip, &s->battery_capacity);
+	ret = pm8150b_fg_capacity(chip, &s->battery_capacity, &s->battery_soc_raw);
 	if (ret)
 		return ret;
+	if (chip->receiver) {
+		ret = pm8150b_read_wireless_input(chip, s);
+		if (ret)
+			return ret;
+	}
 	if (chip->board_thermal && s->present) {
-		bool wired = s->usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
+		bool wired = !s->wireless &&
+			     (s->usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
 			     s->usb_type == POWER_SUPPLY_USB_TYPE_CDP ||
-			     s->usb_type == POWER_SUPPLY_USB_TYPE_PD;
+			     s->usb_type == POWER_SUPPLY_USB_TYPE_PD);
 
 		ret = pm8150b_read_board_temperature(chip, wired, &s->board_temperature_mc);
 		if (ret)
@@ -1769,7 +1944,7 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 	int batvolt_threshold_ua;
 
 	target->disable_charging = false;
-	target->suspend_input = !s->present || !chip->typec_online;
+	target->suspend_input = !s->present || (!s->wireless && !chip->typec_online);
 	chip->temp_zone = pm8150b_next_temp_zone(chip->temp_zone,
 						 s->battery_temp_decic);
 	target->fcc_ua = chip->profile_fcc_ua;
@@ -1793,8 +1968,10 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 	case PM8150B_TEMP_NORMAL:
 		break;
 	}
-	if (!s->present || !chip->typec_online || s->battery_temp_limited ||
+	if (target->suspend_input || s->battery_temp_limited ||
 	    s->battery_missing || s->battery_overvoltage)
+		target->disable_charging = true;
+	if (s->wireless && !chip->qi_profile.current_ua)
 		target->disable_charging = true;
 
 	if (s->battery_temp_decic >= 0 && s->battery_temp_decic < 150)
@@ -1836,7 +2013,7 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 		target->fcc_ua = min(target->fcc_ua, chip->bvp_fcc_ua);
 
 	target->input_current_ua = s->source_current_max_ua;
-	if (s->usb_type == POWER_SUPPLY_USB_TYPE_SDP &&
+	if (!s->wireless && s->usb_type == POWER_SUPPLY_USB_TYPE_SDP &&
 	    pm8150b_use_gadget_limit(chip->typec_online, chip->typec_current_max_ua)) {
 		int gadget_limit = chip->gadget_current_limit_ua;
 
@@ -1849,7 +2026,7 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 					 PM8150B_USB_ICL_FAST_5V_UA);
 	target->input_current_ua = rounddown(target->input_current_ua,
 					     PM8150B_USB_ICL_STEP_UA);
-	if (s->aicl_max_reached)
+	if (!s->wireless && s->aicl_max_reached)
 		target->input_current_ua = min(target->input_current_ua,
 					     PM8150B_USB_ICL_UNKNOWN_UA);
 	if (s->die_temp_rst)
@@ -1892,9 +2069,61 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 	pm8150b_apply_taper(chip, s, target);
 }
 
+static void pm8150b_limit_dc_current(struct pm8150b_charger *chip,
+				     const struct pm8150b_policy_snapshot *s,
+				     struct pm8150b_policy_target *target)
+{
+	if (!s->wireless || target->suspend_input) {
+		chip->dc_icl_ua = 0;
+		chip->dc_icl_next_step = 0;
+		chip->dcin_uv_count = 0;
+		chip->dcin_uv_last = 0;
+		return;
+	}
+
+	if (!chip->dc_icl_ua)
+		return;
+	if (time_after_eq(jiffies, chip->dc_icl_next_step)) {
+		chip->dc_icl_ua += PM8150B_DC_ICL_STEP_UA;
+		if (chip->dc_icl_ua >= s->source_current_max_ua) {
+			chip->dc_icl_ua = 0;
+			chip->dc_icl_next_step = 0;
+			return;
+		}
+		chip->dc_icl_next_step = jiffies + msecs_to_jiffies(PM8150B_DC_ICL_RETRY_MS);
+	}
+
+	target->input_current_ua = min(target->input_current_ua, chip->dc_icl_ua);
+}
+
+static int pm8150b_wireless_recover(struct pm8150b_charger *chip,
+				   const struct pm8150b_policy_snapshot *s)
+{
+	int ret;
+
+	if (!s->wireless) {
+		chip->dc_recover_after = 0;
+		return 0;
+	}
+	if (!chip->dc_recover_after || time_before(jiffies, chip->dc_recover_after))
+		return 0;
+
+	chip->dc_recover_after = 0;
+	if (s->online || !s->dc_vashdn || s->phase != PM8150B_PAUSE_CHARGE)
+		return 0;
+
+	ret = idtp9222_restart(chip->receiver);
+	if (!ret) {
+		chip->qi_profile.current_ua = 0;
+		chip->wireless_reported_full = false;
+	}
+
+	return ret;
+}
+
 static int pm8150b_sync_typec_supply(struct pm8150b_charger *chip);
 
-static int pm8150b_update_usb_input(struct pm8150b_charger *chip)
+static int pm8150b_update_input(struct pm8150b_charger *chip)
 {
 	struct pm8150b_policy_snapshot s;
 	struct pm8150b_policy_target target;
@@ -1906,20 +2135,23 @@ static int pm8150b_update_usb_input(struct pm8150b_charger *chip)
 	ret = pm8150b_read_policy_snapshot(chip, &s);
 	if (ret)
 		return ret;
-	if (s.present != chip->input_present) {
-		chip->input_present = s.present;
+	if (s.usb_present != chip->input_present) {
+		chip->input_present = s.usb_present;
 		chip->gadget_current_limit_ua = -1;
 		chip->gadget_current_limit_valid = false;
+		chip->parallel_enable_after = s.usb_present ?
+			jiffies + msecs_to_jiffies(PM8150B_PARALLEL_ENABLE_DELAY_MS) : 0;
 		pm8150b_reset_taper(chip);
-		if (s.present) {
-			chip->parallel_enable_after = jiffies +
-				msecs_to_jiffies(PM8150B_PARALLEL_ENABLE_DELAY_MS);
-			chip->bvp_next_step = jiffies;
-		} else {
-			chip->parallel_enable_after = 0;
-			chip->bvp_next_step = 0;
-			chip->bvp_fcc_ua = 0;
-		}
+	}
+	if (s.wireless != chip->wireless_present) {
+		chip->wireless_present = s.wireless;
+		pm8150b_reset_taper(chip);
+	}
+	if (s.present && !chip->bvp_next_step) {
+		chip->bvp_next_step = jiffies;
+	} else if (!s.present) {
+		chip->bvp_next_step = 0;
+		chip->bvp_fcc_ua = 0;
 	}
 	ret = pm8150b_read_charge_phase(chip, &chip->charge_phase);
 	if (ret)
@@ -1931,20 +2163,22 @@ static int pm8150b_update_usb_input(struct pm8150b_charger *chip)
 	if (ret)
 		return ret;
 	pm8150b_calculate_policy(chip, &s, &target);
+	pm8150b_limit_dc_current(chip, &s, &target);
 
-	if (!s.present) {
+	if (!s.usb_present) {
 		chip->gadget_current_limit_ua = -1;
 		chip->gadget_current_limit_valid = false;
 		pm8150b_reset_aicl_state(chip);
-		chip->bvp_next_step = 0;
-		chip->bvp_fcc_ua = 0;
 		/* Fall back to the BC1.2 unknown-charger limit until APSD runs. */
-		target.input_current_ua = PM8150B_USB_ICL_UNKNOWN_UA;
+		if (!s.wireless)
+			target.input_current_ua = PM8150B_USB_ICL_UNKNOWN_UA;
 	}
 	if (s.usb_type != POWER_SUPPLY_USB_TYPE_PD)
 		chip->usb_voltage_max_uv = PM8150B_USB_VOLTAGE_5V_UV;
 
 	ret = pm8150b_apply_limits(chip, &s, &target, true);
+	if (!ret)
+		ret = pm8150b_wireless_recover(chip, &s);
 	if (!ret && !chip->shutting_down)
 		pm8150b_fg_update_learning(chip, &s, &target);
 
@@ -1963,7 +2197,7 @@ static void pm8150b_policy_work(struct work_struct *work)
 		mutex_unlock(&chip->usb_lock);
 		return;
 	}
-	ret = pm8150b_update_usb_input(chip);
+	ret = pm8150b_update_input(chip);
 	/* Feeding is conditional on a complete, successful policy update. */
 	if (!ret)
 		ret = regmap_write(chip->regmap, PM8150B_WDOG_PET,
@@ -1992,13 +2226,28 @@ static void pm8150b_policy_work(struct work_struct *work)
 					 jiffies_to_msecs(chip->bvp_next_step -
 							   jiffies));
 	}
+	if (chip->dc_icl_next_step) {
+		if (time_after_eq(jiffies, chip->dc_icl_next_step))
+			delay_ms = 0;
+		else
+			delay_ms = min_t(unsigned long, delay_ms,
+					 jiffies_to_msecs(chip->dc_icl_next_step - jiffies));
+	}
+	if (chip->dc_recover_after && time_before(jiffies, chip->dc_recover_after))
+		delay_ms = min_t(unsigned long, delay_ms,
+				 jiffies_to_msecs(chip->dc_recover_after - jiffies));
+	if (chip->wireless_ept_after && time_before(jiffies, chip->wireless_ept_after))
+		delay_ms = min_t(unsigned long, delay_ms,
+				 jiffies_to_msecs(chip->wireless_ept_after - jiffies));
 	if (ret) {
 		delay_ms = PM8150B_POLICY_NORMAL_MS;
 		dev_err_ratelimited(chip->dev, "Failed to update charging policy: %d\n", ret);
 	}
-	present = chip->input_present;
+	present = chip->input_present || chip->wireless_present || chip->wireless_ept_after;
 
 	power_supply_changed(chip->usb);
+	if (chip->wireless)
+		power_supply_changed(chip->wireless);
 	power_supply_changed(chip->battery);
 	if (!READ_ONCE(chip->shutting_down) && (ret || present))
 		mod_delayed_work(system_dfl_wq, &chip->policy_work,
@@ -2172,6 +2421,11 @@ static int pm8150b_battery_status(struct pm8150b_charger *chip, int *status)
 	ret = pm8150b_usb_online(chip, &online);
 	if (ret)
 		return ret;
+	if (!online && chip->receiver) {
+		ret = pm8150b_dc_online(chip, &online);
+		if (ret)
+			return ret;
+	}
 	ret = regmap_read(chip->regmap, PM8150B_CHGR_STATUS_1, &val);
 	if (ret)
 		return ret;
@@ -2191,7 +2445,10 @@ static int pm8150b_battery_status(struct pm8150b_charger *chip, int *status)
 		break;
 	case PM8150B_TERMINATE_CHARGE:
 	case PM8150B_INHIBIT_CHARGE:
-		*status = POWER_SUPPLY_STATUS_FULL;
+		*status = READ_ONCE(chip->charge_behaviour) ==
+			  POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE ||
+			  READ_ONCE(chip->charge_limit_inhibited) ?
+			    POWER_SUPPLY_STATUS_NOT_CHARGING : POWER_SUPPLY_STATUS_FULL;
 		break;
 	case PM8150B_PAUSE_CHARGE:
 	case PM8150B_DISABLE_CHARGE:
@@ -2323,7 +2580,7 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 		val->intval = chip->technology;
 		return 0;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		return pm8150b_fg_capacity(chip, &val->intval);
+		return pm8150b_fg_capacity(chip, &val->intval, NULL);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return pm8150b_fg_voltage(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -2334,7 +2591,7 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 		full = READ_ONCE(chip->charge_full_uah);
 		if (!full)
 			return -ENODATA;
-		ret = pm8150b_fg_capacity(chip, &val->intval);
+		ret = pm8150b_fg_capacity(chip, &val->intval, NULL);
 		if (!ret)
 			val->intval = DIV_ROUND_CLOSEST_ULL((u64)val->intval * full, 100);
 		return ret;
@@ -2579,6 +2836,55 @@ static const struct power_supply_desc pm8150b_usb_desc = {
 	.property_is_writeable = pm8150b_usb_property_is_writeable,
 };
 
+static enum power_supply_property pm8150b_wireless_properties[] = {
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+};
+
+static int pm8150b_wireless_get_property(struct power_supply *psy,
+					 enum power_supply_property psp,
+					 union power_supply_propval *val)
+{
+	struct pm8150b_charger *chip = power_supply_get_drvdata(psy);
+	unsigned int reg;
+	int ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_PRESENT:
+		return pm8150b_dc_present(chip, &val->intval);
+	case POWER_SUPPLY_PROP_ONLINE:
+		return pm8150b_dc_online(chip, &val->intval);
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		ret = regmap_read(chip->regmap, PM8150B_DCDC_DC_ICL_CFG, &reg);
+		if (!ret)
+			val->intval = reg * PM8150B_DC_ICL_STEP_UA;
+		return ret;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		ret = pm8150b_dc_online(chip, &val->intval);
+		if (ret || !val->intval)
+			return ret;
+		mutex_lock(&chip->usb_lock);
+		val->intval = psp == POWER_SUPPLY_PROP_CURRENT_MAX ?
+			chip->qi_profile.current_ua : chip->qi_profile.voltage_uv;
+		mutex_unlock(&chip->usb_lock);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc pm8150b_wireless_desc = {
+	.name = "wireless",
+	.type = POWER_SUPPLY_TYPE_WIRELESS,
+	.properties = pm8150b_wireless_properties,
+	.num_properties = ARRAY_SIZE(pm8150b_wireless_properties),
+	.get_property = pm8150b_wireless_get_property,
+};
+
 static int pm8150b_load_battery_info(struct pm8150b_charger *chip)
 {
 	struct power_supply_battery_info *info;
@@ -2802,7 +3108,8 @@ static irqreturn_t pm8150b_soc_delta_irq(int irq, void *data)
 
 	/* Evaluate end/resume charge thresholds as soon as SOC changes. */
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down && !chip->suspended && chip->input_present)
+	if (!chip->shutting_down && !chip->suspended &&
+	    (chip->input_present || chip->wireless_present))
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	mutex_unlock(&chip->usb_lock);
 	power_supply_changed(chip->battery);
@@ -2819,6 +3126,75 @@ static irqreturn_t pm8150b_usb_update_irq(int irq, void *data)
 	mutex_unlock(&chip->usb_lock);
 
 	return pm8150b_changed_irq(irq, data);
+}
+
+static irqreturn_t pm8150b_wireless_detect_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+	int ret;
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && idtp9222_detected(chip->receiver)) {
+		ret = regmap_clear_bits(chip->regmap, PM8150B_DCIN_CMD_IL,
+					PM8150B_DCIN_EN_OVERRIDE);
+		if (ret)
+			dev_err_ratelimited(chip->dev, "Failed to clear DC input override: %d\n",
+					    ret);
+	}
+	if (!chip->shutting_down)
+		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	mutex_unlock(&chip->usb_lock);
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t pm8150b_dcin_uv_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+	unsigned int raw;
+	ktime_t now;
+	int ret;
+
+	mutex_lock(&chip->usb_lock);
+	if (chip->shutting_down || !chip->wireless_present)
+		goto out;
+
+	now = ktime_get_boottime();
+	if (chip->dcin_uv_last &&
+	    ktime_ms_delta(now, chip->dcin_uv_last) < PM8150B_DC_UV_STORM_MS)
+		chip->dcin_uv_count++;
+	else
+		chip->dcin_uv_count = 0;
+	chip->dcin_uv_last = now;
+	if (chip->dcin_uv_count <= PM8150B_DC_UV_STORM_COUNT)
+		goto out;
+
+	chip->dcin_uv_count = 0;
+	ret = regmap_read(chip->regmap, PM8150B_DCDC_DC_ICL_CFG, &raw);
+	if (ret)
+		goto out;
+
+	chip->dc_icl_ua = max_t(int, ((int)raw - 1) * PM8150B_DC_ICL_STEP_UA,
+				 PM8150B_DC_ICL_MIN_UA);
+	chip->dc_icl_next_step = jiffies + msecs_to_jiffies(PM8150B_DC_ICL_RETRY_MS);
+	mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+out:
+	mutex_unlock(&chip->usb_lock);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t pm8150b_dcin_vashdn_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down) {
+		chip->dc_recover_after = jiffies + msecs_to_jiffies(PM8150B_DC_VASHDN_DELAY_MS);
+		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	}
+	mutex_unlock(&chip->usb_lock);
+
+	return IRQ_HANDLED;
 }
 
 static irqreturn_t pm8150b_charge_state_irq(int irq, void *data)
@@ -2940,16 +3316,14 @@ static void pm8150b_disable_irq_wake(void *data)
 	disable_irq_wake((unsigned long)data);
 }
 
-static int pm8150b_request_irq(struct platform_device *pdev, const char *name,
-			       irq_handler_t handler, bool wake)
+static int pm8150b_setup_irq(struct platform_device *pdev, int irq, const char *name,
+			     irq_handler_t handler, unsigned long flags, bool wake)
 {
-	int irq, ret;
+	int ret;
 
-	irq = platform_get_irq_byname(pdev, name);
-	if (irq < 0)
-		return irq;
 	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL, handler,
-					IRQF_ONESHOT, name, platform_get_drvdata(pdev));
+					IRQF_ONESHOT | flags, name,
+					platform_get_drvdata(pdev));
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to request %s IRQ\n", name);
@@ -2964,6 +3338,17 @@ static int pm8150b_request_irq(struct platform_device *pdev, const char *name,
 	return devm_add_action_or_reset(&pdev->dev,
 					pm8150b_disable_irq_wake,
 					(void *)(unsigned long)irq);
+}
+
+static int pm8150b_request_irq(struct platform_device *pdev, const char *name,
+			       irq_handler_t handler, bool wake)
+{
+	int irq = platform_get_irq_byname(pdev, name);
+
+	if (irq < 0)
+		return irq;
+
+	return pm8150b_setup_irq(pdev, irq, name, handler, 0, wake);
 }
 
 static void pm8150b_stop(void *data)
@@ -3014,6 +3399,59 @@ static int pm8150b_init_board_thermal(struct pm8150b_charger *chip)
 		return -ENOMEM;
 
 	return 0;
+}
+
+static int pm8150b_init_wireless(struct platform_device *pdev,
+				 struct pm8150b_charger *chip)
+{
+	struct power_supply_config config = {
+		.drv_data = chip,
+		.fwnode = dev_fwnode(chip->dev),
+	};
+	struct idtp9222 *receiver;
+	int ret;
+
+	if (!device_property_present(chip->dev, "qcom,wireless-receiver"))
+		return 0;
+
+	receiver = devm_idtp9222_get(chip->dev, "qcom,wireless-receiver");
+	if (IS_ERR(receiver))
+		return dev_err_probe(chip->dev, PTR_ERR(receiver),
+				     "Failed to get wireless power receiver\n");
+	chip->receiver = receiver;
+
+	ret = pm8150b_set_dc_input(chip, true, 0);
+	if (ret)
+		return ret;
+	ret = regmap_write(chip->regmap, PM8150B_DCDC_DC_ICL_CFG,
+			   PM8150B_DC_ICL_MIN_UA / PM8150B_DC_ICL_STEP_UA);
+	if (ret)
+		return ret;
+	/* The receiver controls removal of the DC source. */
+	ret = regmap_clear_bits(chip->regmap, PM8150B_DCIN_LOAD_CFG,
+				PM8150B_DC_INPUT_MISS_POLL);
+	if (ret)
+		return ret;
+
+	chip->wireless = devm_power_supply_register(chip->dev,
+						    &pm8150b_wireless_desc, &config);
+	if (IS_ERR(chip->wireless))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->wireless),
+				     "Failed to register wireless power supply\n");
+
+	ret = pm8150b_request_irq(pdev, "dcin-plugin", pm8150b_usb_update_irq, true);
+	if (ret)
+		return ret;
+	ret = pm8150b_request_irq(pdev, "dcin-uv", pm8150b_dcin_uv_irq, true);
+	if (ret)
+		return ret;
+	ret = pm8150b_request_irq(pdev, "dcin-vashdn", pm8150b_dcin_vashdn_irq, false);
+	if (ret)
+		return ret;
+
+	return pm8150b_setup_irq(pdev, idtp9222_detect_irq(chip->receiver),
+				 "wireless-detect", pm8150b_wireless_detect_irq,
+				 IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING, true);
 }
 
 static int pm8150b_probe(struct platform_device *pdev)
@@ -3152,6 +3590,9 @@ static int pm8150b_probe(struct platform_device *pdev)
 	ret = devm_device_init_wakeup(chip->dev);
 	if (ret)
 		return ret;
+	ret = pm8150b_init_wireless(pdev, chip);
+	if (ret)
+		return ret;
 
 	/*
 	 * The charger state machine toggles several times per second while
@@ -3224,7 +3665,7 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	mutex_lock(&chip->usb_lock);
-	ret = pm8150b_update_usb_input(chip);
+	ret = pm8150b_update_input(chip);
 	if (!ret) {
 		chip->shutting_down = false;
 		mod_delayed_work(system_dfl_wq, &chip->policy_work,
@@ -3233,7 +3674,7 @@ static int pm8150b_probe(struct platform_device *pdev)
 	mutex_unlock(&chip->usb_lock);
 	if (ret)
 		return dev_err_probe(chip->dev, ret,
-				     "Failed to configure USB input limits\n");
+				     "Failed to configure charging input limits\n");
 
 	dev_info(chip->dev,
 		 "PM8150B power_supply enabled, battery limits %d uA/%d uV, %d%% recharge\n",
@@ -3298,3 +3739,4 @@ module_platform_driver(pm8150b_driver);
 
 MODULE_DESCRIPTION("Qualcomm PM8150B charger and fuel gauge driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IDTP9222");

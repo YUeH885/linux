@@ -12596,6 +12596,13 @@ S:	Maintained
 W:	https://github.com/o2genum/ideapad-slidebar
 F:	drivers/input/misc/ideapad_slidebar.c
 
+IDT P9222 WIRELESS POWER RECEIVER
+M:	Yuzu <yuzu23234@gmail.com>
+S:	Maintained
+F:	Documentation/devicetree/bindings/power/supply/idt,p9222.yaml
+F:	drivers/power/supply/idtp9222.c
+F:	drivers/power/supply/idtp9222.h
+
 IDT VersaClock 5 CLOCK DRIVER
 M:	Luca Ceresoli <luca@lucaceresoli.net>
 S:	Maintained
