@@ -11,12 +11,14 @@
 #include <linux/debugfs.h>
 #include <linux/ktime.h>
 #include <linux/bits.h>
+#include <linux/sched.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_rect.h>
@@ -1048,34 +1050,13 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
 	return 0;
 }
 
-/**
- * dpu_crtc_commit_kickoff - trigger kickoff of the commit for this crtc
- * @crtc: Pointer to drm crtc object
- */
-void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
+static void dpu_crtc_kickoff(struct drm_crtc *crtc)
 {
 	struct drm_encoder *encoder;
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
-
-	/*
-	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
-	 * it means we are trying to start a CRTC whose state is disabled:
-	 * nothing else needs to be done.
-	 */
-	if (unlikely(!cstate->num_mixers))
-		return;
 
 	DPU_ATRACE_BEGIN("crtc_commit");
-
-	drm_for_each_encoder_mask(encoder, crtc->dev,
-			crtc->state->encoder_mask) {
-		if (!dpu_encoder_is_valid_for_commit(encoder)) {
-			DRM_DEBUG_ATOMIC("invalid FB not kicking off crtc\n");
-			goto end;
-		}
-	}
 
 	if (drm_crtc_in_clone_mode(crtc->state)) {
 		if (dpu_crtc_kickoff_clone_mode(crtc))
@@ -1111,6 +1092,54 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 end:
 	DPU_ATRACE_END("crtc_commit");
+}
+
+static void dpu_crtc_kickoff_work(struct kthread_work *work)
+{
+	struct dpu_crtc *dpu_crtc = container_of(work, struct dpu_crtc, kickoff_work);
+
+	dpu_crtc_kickoff(&dpu_crtc->base);
+}
+
+/**
+ * dpu_crtc_commit_kickoff - trigger kickoff of the commit for this crtc
+ * @crtc: Pointer to drm crtc object
+ */
+void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct drm_encoder *encoder;
+	bool wait_for_pp_done = false;
+
+	if (unlikely(!cstate->num_mixers))
+		return;
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+		if (!dpu_encoder_is_valid_for_commit(encoder)) {
+			DRM_DEBUG_ATOMIC("invalid FB not kicking off crtc\n");
+			return;
+		}
+
+		wait_for_pp_done |= dpu_encoder_waits_for_pp_done(encoder);
+	}
+
+	if (!wait_for_pp_done) {
+		dpu_crtc_kickoff(crtc);
+		return;
+	}
+
+	/*
+	 * Keep the commit serialized and avoid a scheduling delay between
+	 * PP_DONE and the next kickoff, which must be issued before TE.
+	 */
+	kthread_queue_work(dpu_crtc->kickoff_worker, &dpu_crtc->kickoff_work);
+	kthread_flush_work(&dpu_crtc->kickoff_work);
+}
+
+static void dpu_crtc_destroy_kickoff_worker(struct drm_device *dev, void *data)
+{
+	kthread_destroy_worker(data);
 }
 
 static void dpu_crtc_reset(struct drm_crtc *crtc)
@@ -1931,6 +1960,19 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 			crtc->name, ret);
 		return ERR_PTR(ret);
 	}
+
+	dpu_crtc->kickoff_worker = kthread_run_worker(0, "dpu_kickoff:%u",
+						     crtc->base.id);
+	if (IS_ERR(dpu_crtc->kickoff_worker))
+		return ERR_CAST(dpu_crtc->kickoff_worker);
+
+	ret = drmm_add_action_or_reset(dev, dpu_crtc_destroy_kickoff_worker,
+				       dpu_crtc->kickoff_worker);
+	if (ret)
+		return ERR_PTR(ret);
+
+	kthread_init_work(&dpu_crtc->kickoff_work, dpu_crtc_kickoff_work);
+	sched_set_fifo_low(dpu_crtc->kickoff_worker->task);
 
 	DRM_DEBUG_KMS("%s: successfully initialized crtc\n", dpu_crtc->name);
 	return crtc;

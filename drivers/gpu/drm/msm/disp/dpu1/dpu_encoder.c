@@ -2109,6 +2109,23 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 					 dsc, dsc_common_mode, initial_lines);
 }
 
+bool dpu_encoder_waits_for_pp_done(struct drm_encoder *encoder)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(encoder);
+	unsigned int i;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys->intf_mode == INTF_MODE_CMD &&
+		    phys->irq[INTR_IDX_PINGPONG] &&
+		    atomic_read(&phys->pending_kickoff_cnt))
+			return true;
+	}
+
+	return false;
+}
+
 /**
  * dpu_encoder_prepare_for_kickoff - schedule double buffer flip of the ctl
  *	path (i.e. ctl flush and start) at next appropriate time.
