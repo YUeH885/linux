@@ -13,6 +13,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
@@ -183,7 +184,27 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FG_MEM_ARB_CFG		0x4340
 #define PM8150B_FG_MEM_INTF_CFG	0x4350
 #define PM8150B_FG_DMA_CTL		0x4371
+#define PM8150B_FG_NOM_CAP		0x46ea
+#define PM8150B_FG_ACT_CAP_V1		0x4734
+#define PM8150B_FG_ACT_CAP_V2		0x4738
+#define PM8150B_FG_CYCLE_COUNT		0x4740
+#define PM8150B_FG_PROFILE_INTEGRITY	0x4750
 #define PM8150B_FG_BATT_TEMP		0x4858
+#define PM8150B_FG_BATT_SOC_V1		0x4976
+#define PM8150B_FG_BATT_SOC_V2		0x4982
+#define PM8150B_FG_CC_SOC_SW_V1		0x4988
+#define PM8150B_FG_CC_SOC_SW_V2		0x4994
+
+#define PM8150B_FG_PROFILE_LOADED	BIT(0)
+#define PM8150B_FG_CYCLE_BUCKETS		8
+#define PM8150B_FG_MAX_CYCLES		3000
+#define PM8150B_FG_SDAM_VALID		0xa5
+#define PM8150B_FG_SDAM_CALIBRATED	0x4c
+#define PM8150B_FG_CC_SOC_MAX		GENMASK(29, 0)
+#define PM8150B_FG_LEARN_MAX_SOC		15
+#define PM8150B_FG_LEARN_END_SOC		95
+#define PM8150B_FG_LEARN_MIN_TEMP	150
+#define PM8150B_FG_LEARN_MAX_TEMP	445
 
 #define PM8150B_CHGR_STATUS_MASK	GENMASK(2, 0)
 #define PM8150B_CHGR_BAT_OV		BIT(1)
@@ -347,6 +368,14 @@ struct pm8150b_policy_target {
 	bool suspend_input;
 };
 
+struct pm8150b_fg_health {
+	__le16 cycles[PM8150B_FG_CYCLE_BUCKETS];
+	__le16 capacity;
+	u8 cookie;
+	/* The factory cookie is also set when the profile seeds a nominal value. */
+	u8 calibrated;
+};
+
 struct pm8150b_charger {
 	struct device *dev;
 	struct regmap *regmap;
@@ -421,6 +450,13 @@ struct pm8150b_charger {
 	bool suspended;
 	int technology;
 	int charge_full_design_uah;
+	struct nvmem_cell *fg_health_cell;
+	struct pm8150b_fg_health fg_health;
+	u32 fg_initial_cc_soc;
+	int fg_nominal_uah;
+	int fg_learn_base_uah;
+	int charge_full_uah;
+	int cycle_count;
 	int voltage_max_design_uv;
 	int constant_charge_current_max_ua;
 	int constant_charge_voltage_max_uv;
@@ -518,25 +554,257 @@ static int pm8150b_fg_init(struct pm8150b_charger *chip)
 			    PM8150B_FG_ALG_ACTIVE_PEEK_CFG);
 }
 
-static int pm8150b_fg_read_temp(struct pm8150b_charger *chip, int *temp)
+static int pm8150b_fg_access_sram(struct pm8150b_charger *chip, unsigned int reg,
+				 void *buf, size_t len, bool write)
 {
-	u8 buf[2];
 	int ret, ret2;
 
 	mutex_lock(&chip->fg_lock);
 	ret = pm8150b_fg_request(chip);
-	if (!ret)
-		ret = regmap_bulk_read(chip->regmap, PM8150B_FG_BATT_TEMP,
-				       buf, sizeof(buf));
+	if (!ret) {
+		if (write)
+			ret = regmap_bulk_write(chip->regmap, reg, buf, len);
+		else
+			ret = regmap_bulk_read(chip->regmap, reg, buf, len);
+	}
 	ret2 = pm8150b_fg_release(chip);
 	mutex_unlock(&chip->fg_lock);
+
+	return ret ?: ret2;
+}
+
+static int pm8150b_fg_read_sram(struct pm8150b_charger *chip, unsigned int reg,
+			       void *buf, size_t len)
+{
+	return pm8150b_fg_access_sram(chip, reg, buf, len, false);
+}
+
+static int pm8150b_fg_read_temp(struct pm8150b_charger *chip, int *temp)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_BATT_TEMP, buf, sizeof(buf));
 	if (ret)
 		return ret;
-	if (ret2)
-		return ret2;
 
 	*temp = sign_extend32(get_unaligned_le16(buf), 9) * 100 / 40;
 	return 0;
+}
+
+static int pm8150b_fg_cycle_count(const __le16 *buckets, bool saved)
+{
+	unsigned int total = 0;
+	int i;
+
+	for (i = 0; i < PM8150B_FG_CYCLE_BUCKETS; i++)
+		total += le16_to_cpu(buckets[i]);
+
+	/* An empty SRAM table may have been reset when the PMIC lost power. */
+	if ((!saved && !total) ||
+	    total > PM8150B_FG_MAX_CYCLES * PM8150B_FG_CYCLE_BUCKETS)
+		return -ENODATA;
+
+	return total / PM8150B_FG_CYCLE_BUCKETS;
+}
+
+static int pm8150b_fg_full_capacity(struct pm8150b_charger *chip, __le16 raw)
+{
+	int uah = le16_to_cpu(raw) * 1000;
+
+	if (!uah || uah > 2 * chip->charge_full_design_uah)
+		return 0;
+
+	return uah;
+}
+
+static int pm8150b_fg_read_saved_health(struct pm8150b_charger *chip)
+{
+	struct pm8150b_fg_health *saved;
+	struct nvmem_cell *cell;
+	size_t len;
+
+	if (!device_property_present(chip->dev, "nvmem-cells"))
+		return 0;
+
+	cell = devm_nvmem_cell_get(chip->dev, "fg-health");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+	chip->fg_health_cell = cell;
+
+	saved = nvmem_cell_read(cell, &len);
+	if (IS_ERR(saved))
+		return PTR_ERR(saved);
+
+	if (len == sizeof(*saved) &&
+	    saved->cookie == PM8150B_FG_SDAM_VALID) {
+		chip->fg_health = *saved;
+		chip->cycle_count = pm8150b_fg_cycle_count(saved->cycles, true);
+	}
+	kfree(saved);
+
+	return 0;
+}
+
+static int pm8150b_fg_read_health(struct pm8150b_charger *chip)
+{
+	__le16 buckets[PM8150B_FG_CYCLE_BUCKETS], capacity, nominal;
+	unsigned int reg;
+	bool calibrated;
+	u8 profile;
+	int ret;
+
+	chip->cycle_count = -ENODATA;
+	memset(chip->fg_health.cycles, 0xff, sizeof(chip->fg_health.cycles));
+	ret = pm8150b_fg_read_saved_health(chip);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret)
+		dev_warn(chip->dev, "Failed to read saved fuel gauge data: %d\n",
+			 ret);
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_PROFILE_INTEGRITY,
+				  &profile, sizeof(profile));
+	if (ret || !(profile & PM8150B_FG_PROFILE_LOADED))
+		return ret;
+
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_NOM_CAP,
+				  &nominal, sizeof(nominal));
+	if (ret)
+		return ret;
+
+	chip->fg_nominal_uah = pm8150b_fg_full_capacity(chip, nominal);
+	capacity = chip->fg_health.capacity;
+	calibrated = chip->fg_health.calibrated == PM8150B_FG_SDAM_CALIBRATED;
+	if (!pm8150b_fg_full_capacity(chip, capacity) ||
+	    (capacity == nominal && !calibrated)) {
+		calibrated = false;
+		reg = chip->fg_dma_alg_wait ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
+		ret = pm8150b_fg_read_sram(chip, reg, &capacity, sizeof(capacity));
+		if (ret)
+			return ret;
+	}
+
+	/* Loading a new fuel gauge profile seeds ACT_CAP with NOM_CAP. */
+	if (nominal && (capacity != nominal || calibrated))
+		chip->charge_full_uah = pm8150b_fg_full_capacity(chip, capacity);
+
+	if (chip->cycle_count < 0) {
+		ret = pm8150b_fg_read_sram(chip, PM8150B_FG_CYCLE_COUNT,
+					  buckets, sizeof(buckets));
+		if (ret)
+			return ret;
+		chip->cycle_count = pm8150b_fg_cycle_count(buckets, false);
+		if (chip->cycle_count >= 0)
+			memcpy(chip->fg_health.cycles, buckets, sizeof(buckets));
+	}
+
+	return 0;
+}
+
+static int pm8150b_fg_begin_learning(struct pm8150b_charger *chip,
+				     unsigned int cc_reg)
+{
+	unsigned int batt_reg, cap_reg;
+	__le16 cap_raw;
+	__le32 raw;
+	u32 soc, cc;
+	int baseline, ret;
+
+	batt_reg = chip->fg_dma_alg_wait ? PM8150B_FG_BATT_SOC_V1 : PM8150B_FG_BATT_SOC_V2;
+	ret = pm8150b_fg_read_sram(chip, batt_reg, &raw, sizeof(raw));
+	if (ret)
+		return ret;
+	soc = le32_to_cpu(raw);
+	if (DIV_ROUND_CLOSEST_ULL((u64)soc * 100, U32_MAX) > PM8150B_FG_LEARN_MAX_SOC)
+		return 0;
+
+	cap_reg = chip->fg_dma_alg_wait ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
+	ret = pm8150b_fg_read_sram(chip, cap_reg, &cap_raw, sizeof(cap_raw));
+	if (ret)
+		return ret;
+	baseline = pm8150b_fg_full_capacity(chip, cap_raw);
+	if (!baseline)
+		baseline = chip->fg_nominal_uah;
+
+	/* The software coulomb counter must start at the gauge's internal SOC. */
+	cc = div_u64((u64)soc * PM8150B_FG_CC_SOC_MAX, U32_MAX);
+	raw = cpu_to_le32(cc);
+	ret = pm8150b_fg_access_sram(chip, cc_reg, &raw, sizeof(raw), true);
+	if (ret)
+		return ret;
+
+	chip->fg_initial_cc_soc = cc;
+	chip->fg_learn_base_uah = baseline;
+	dev_info(chip->dev, "Fuel gauge capacity learning started\n");
+	return 0;
+}
+
+static int pm8150b_fg_finish_learning(struct pm8150b_charger *chip,
+				      unsigned int cc_reg, int baseline)
+{
+	struct pm8150b_fg_health saved = chip->fg_health;
+	__le32 raw;
+	s32 cc;
+	int cap_uah, ret;
+
+	ret = pm8150b_fg_read_sram(chip, cc_reg, &raw, sizeof(raw));
+	if (ret)
+		return ret;
+	cc = le32_to_cpu(raw);
+	/* An interrupted or reset counter cannot account for a full charge. */
+	if (cc < 0 ||
+	    (u32)cc < chip->fg_initial_cc_soc + PM8150B_FG_CC_SOC_MAX / 2)
+		return 0;
+
+	cap_uah = DIV_ROUND_CLOSEST_ULL((u64)baseline * cc, PM8150B_FG_CC_SOC_MAX);
+	if (cap_uah > chip->fg_nominal_uah * 12 / 10)
+		return 0;
+
+	saved.capacity = cpu_to_le16(DIV_ROUND_CLOSEST(cap_uah, 1000));
+	saved.cookie = PM8150B_FG_SDAM_VALID;
+	saved.calibrated = PM8150B_FG_SDAM_CALIBRATED;
+	ret = nvmem_cell_write(chip->fg_health_cell, &saved, sizeof(saved));
+	if (ret < 0)
+		return ret;
+
+	chip->fg_health = saved;
+	WRITE_ONCE(chip->charge_full_uah, le16_to_cpu(saved.capacity) * 1000);
+	dev_info(chip->dev, "Fuel gauge learned full capacity: %d uAh\n",
+		 chip->charge_full_uah);
+	return 0;
+}
+
+static void pm8150b_fg_update_learning(struct pm8150b_charger *chip,
+				      const struct pm8150b_policy_snapshot *s,
+				      const struct pm8150b_policy_target *target)
+{
+	unsigned int cc_reg;
+	int baseline, ret = 0;
+
+	if (!chip->fg_health_cell || !chip->fg_nominal_uah)
+		return;
+	if (!s->present || target->disable_charging || target->suspend_input ||
+	    chip->charge_end_threshold != 100 ||
+	    target->fv_uv != chip->profile_fv_uv ||
+	    s->battery_temp_decic < PM8150B_FG_LEARN_MIN_TEMP ||
+	    s->battery_temp_decic > PM8150B_FG_LEARN_MAX_TEMP) {
+		chip->fg_learn_base_uah = 0;
+		return;
+	}
+
+	cc_reg = chip->fg_dma_alg_wait ? PM8150B_FG_CC_SOC_SW_V1 : PM8150B_FG_CC_SOC_SW_V2;
+	if (s->phase == PM8150B_TERMINATE_CHARGE && chip->fg_learn_base_uah) {
+		baseline = chip->fg_learn_base_uah;
+		chip->fg_learn_base_uah = 0;
+		if (s->battery_capacity >= PM8150B_FG_LEARN_END_SOC)
+			ret = pm8150b_fg_finish_learning(chip, cc_reg, baseline);
+	} else if (s->online && s->phase == PM8150B_FULLON_CHARGE && !chip->fg_learn_base_uah &&
+		   s->battery_capacity <= PM8150B_FG_LEARN_MAX_SOC) {
+		ret = pm8150b_fg_begin_learning(chip, cc_reg);
+	}
+
+	if (ret)
+		dev_warn_ratelimited(chip->dev, "Failed to update fuel gauge learning: %d\n", ret);
 }
 
 static int pm8150b_fg_set_smb_measure(struct pm8150b_charger *chip,
@@ -1676,7 +1944,11 @@ static int pm8150b_update_usb_input(struct pm8150b_charger *chip)
 	if (s.usb_type != POWER_SUPPLY_USB_TYPE_PD)
 		chip->usb_voltage_max_uv = PM8150B_USB_VOLTAGE_5V_UV;
 
-	return pm8150b_apply_limits(chip, &s, &target, true);
+	ret = pm8150b_apply_limits(chip, &s, &target, true);
+	if (!ret && !chip->shutting_down)
+		pm8150b_fg_update_learning(chip, &s, &target);
+
+	return ret;
 }
 
 static void pm8150b_policy_work(struct work_struct *work)
@@ -1696,8 +1968,10 @@ static void pm8150b_policy_work(struct work_struct *work)
 	if (!ret)
 		ret = regmap_write(chip->regmap, PM8150B_WDOG_PET,
 				   PM8150B_WDOG_PET_BIT);
-	if (ret)
+	if (ret) {
+		chip->fg_learn_base_uah = 0;
 		pm8150b_stop_charging(chip);
+	}
 	if (chip->taper_step_pending) {
 		if (time_after_eq(jiffies, chip->taper_next_step))
 			delay_ms = 0;
@@ -2000,6 +2274,11 @@ static enum power_supply_property pm8150b_battery_properties[] = {
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_ENERGY_FULL,
+	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
 };
 
 static int pm8150b_battery_get_property(struct power_supply *psy,
@@ -2008,7 +2287,7 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 {
 	struct pm8150b_charger *chip = power_supply_get_drvdata(psy);
 	unsigned int reg;
-	int ret;
+	int full, ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -2051,6 +2330,33 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 		return pm8150b_fg_current(chip, &val->intval);
 	case POWER_SUPPLY_PROP_TEMP:
 		return pm8150b_fg_read_temp(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+		full = READ_ONCE(chip->charge_full_uah);
+		if (!full)
+			return -ENODATA;
+		ret = pm8150b_fg_capacity(chip, &val->intval);
+		if (!ret)
+			val->intval = DIV_ROUND_CLOSEST_ULL((u64)val->intval * full, 100);
+		return ret;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = READ_ONCE(chip->charge_full_uah);
+		return val->intval ? 0 : -ENODATA;
+	case POWER_SUPPLY_PROP_ENERGY_FULL:
+	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+		full = READ_ONCE(chip->charge_full_uah);
+		if (!full)
+			return -ENODATA;
+		if (psp == POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN)
+			full = chip->charge_full_design_uah;
+		/* Match the charge-to-energy conversion used by UPower. */
+		val->intval = DIV_ROUND_CLOSEST_ULL((u64)full * chip->voltage_max_design_uv,
+						   1000000);
+		return 0;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		if (chip->cycle_count < 0)
+			return chip->cycle_count;
+		val->intval = chip->cycle_count;
+		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		val->intval = chip->charge_full_design_uah;
 		return 0;
@@ -2817,6 +3123,11 @@ static int pm8150b_probe(struct platform_device *pdev)
 	ret = pm8150b_load_battery_info(chip);
 	if (ret)
 		return dev_err_probe(chip->dev, ret, "Failed to read battery parameters\n");
+	ret = pm8150b_fg_read_health(chip);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret)
+		dev_warn(chip->dev, "Failed to read battery health data: %d\n", ret);
 	ret = pm8150b_clamp_profile(chip);
 	if (ret)
 		return dev_err_probe(chip->dev, ret,
