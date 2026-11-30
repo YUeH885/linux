@@ -1878,6 +1878,26 @@
 	};
 };
 
+&pm8150_0 {
+	nvram@b100 {
+		compatible = "qcom,spmi-sdam";
+		reg = <0xb100>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0 0xb100 0x100>;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			fg_health: battery-health@80 {
+				reg = <0x80 0x14>;
+			};
+		};
+	};
+};
+
 &spmi_bus {
 	pmic@2 {
 		charger@1000 {
@@ -1905,6 +1925,8 @@
 			io-channel-names = "usbin_i", "mid_chg", "xo_therm", "skin_therm";
 			backlight = <&display_panel>;
 			monitored-battery = <&battery>;
+			nvmem-cells = <&fg_health>;
+			nvmem-cell-names = "fg-health";
 			qcom,parallel-charger = <&smb1355>;
 			qcom,parallel-percent = <70>;
 			qcom,auto-recharge-soc = <98>;
