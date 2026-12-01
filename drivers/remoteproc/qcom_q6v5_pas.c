@@ -10,6 +10,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/kernel.h>
@@ -64,6 +65,7 @@ struct qcom_pas_data {
 	int region_assign_vmid;
 	bool early_boot;
 	bool needs_tzmem;
+	u32 interconnect_peak_bw;
 };
 
 struct qcom_pas {
@@ -913,6 +915,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto detach_proxy_pds;
 
+	if (desc->interconnect_peak_bw)
+		pas->q6v5.interconnect_peak_bw = desc->interconnect_peak_bw;
+
 	qcom_add_glink_subdev(rproc, &pas->glink_subdev, desc->ssr_name);
 	qcom_add_smd_subdev(rproc, &pas->smd_subdev);
 	qcom_add_pdm_subdev(rproc, &pas->pdm_subdev);
@@ -1196,6 +1201,8 @@ static const struct qcom_pas_data sm8150_cdsp_resource = {
 	.ssr_name = "cdsp",
 	.sysmon_name = "cdsp",
 	.ssctl_id = 0x17,
+	/* Match the SM8150 PIL's minimum startup vote for CO0 and CO1. */
+	.interconnect_peak_bw = kBps_to_icc(1),
 };
 
 static const struct qcom_pas_data sm8250_cdsp_resource = {
