@@ -610,9 +610,17 @@
 		};
 	};
 
+	qup_virt: interconnect-qup-virt {
+		compatible = "qcom,sm8150-qup-virt";
+		#interconnect-cells = <2>;
+		qcom,bcm-voters = <&apps_bcm_voter>;
+	};
+
 	firmware {
 		scm: scm {
 			compatible = "qcom,scm-sm8150", "qcom,scm";
+			interconnects = <&aggre2_noc MASTER_CRYPTO_CORE_0 0
+					 &mc_virt SLAVE_EBI_CH0 0>;
 			#reset-cells = <1>;
 		};
 	};
@@ -1916,6 +1924,10 @@
 
 			power-domains = <&gcc PCIE_0_GDSC>;
 
+			interconnects = <&aggre2_noc MASTER_PCIE 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_PCIE_0_CFG 0>;
+			interconnect-names = "pcie-mem", "cpu-pcie";
+
 			phys = <&pcie0_phy>;
 			phy-names = "pciephy";
 
@@ -2034,6 +2046,10 @@
 
 			power-domains = <&gcc PCIE_1_GDSC>;
 
+			interconnects = <&aggre2_noc MASTER_PCIE_1 0 &mc_virt SLAVE_EBI_CH0 0>,
+					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_PCIE_1_CFG 0>;
+			interconnect-names = "pcie-mem", "cpu-pcie";
+
 			phys = <&pcie1_phy>;
 			phy-names = "pciephy";
 
@@ -2130,6 +2146,12 @@
 				<0 0>,
 				<0 0>,
 				<0 300000000>;
+
+			interconnects = <&aggre1_noc MASTER_UFS_MEM 0
+					 &mc_virt SLAVE_EBI_CH0 0>,
+					<&gem_noc MASTER_AMPSS_M0 0
+					 &config_noc SLAVE_UFS_MEM_CFG 0>;
+			interconnect-names = "ufs-ddr", "cpu-ufs";
 
 			status = "disabled";
 		};
@@ -2895,6 +2917,9 @@
 
 			memory-region = <&mpss_mem>;
 
+			interconnects = <&mc_virt MASTER_LLCC 0
+					 &mc_virt SLAVE_EBI_CH0 0>;
+
 			qcom,qmp = <&aoss_qmp>;
 
 			qcom,smem-states = <&modem_smp2p_out 0>;
@@ -3517,6 +3542,9 @@
 
 			memory-region = <&cdsp_mem>;
 
+			interconnects = <&compute_noc MASTER_NPU 0
+					 &compute_noc SLAVE_CDSP_MEM_NOC 0>;
+
 			qcom,qmp = <&aoss_qmp>;
 
 			qcom,smem-states = <&cdsp_smp2p_out 0>;
@@ -3719,6 +3747,11 @@
 				 <&rpmhcc RPMH_CXO_CLK>;
 			clock-names = "iface", "core", "xo";
 			iommus = <&apps_smmu 0x6a0 0x0>;
+			interconnects = <&aggre2_noc MASTER_SDCC_2 0
+					 &mc_virt SLAVE_EBI_CH0 0>,
+					<&gem_noc MASTER_AMPSS_M0 0
+					 &config_noc SLAVE_SDCC_2 0>;
+			interconnect-names = "sdhc-ddr", "cpu-sdhc";
 			qcom,dll-config = <0x0007642c>;
 			qcom,ddr-config = <0x80040868>;
 			power-domains = <&rpmhpd SM8150_CX>;
@@ -3731,21 +3764,29 @@
 
 				opp-19200000 {
 					opp-hz = /bits/ 64 <19200000>;
+					opp-peak-kBps = <1600 1600>;
+					opp-avg-kBps = <1046 1600>;
 					required-opps = <&rpmhpd_opp_min_svs>;
 				};
 
 				opp-50000000 {
 					opp-hz = /bits/ 64 <50000000>;
+					opp-peak-kBps = <200000 133320>;
+					opp-avg-kBps = <130718 133320>;
 					required-opps = <&rpmhpd_opp_low_svs>;
 				};
 
 				opp-100000000 {
 					opp-hz = /bits/ 64 <100000000>;
+					opp-peak-kBps = <200000 150000>;
+					opp-avg-kBps = <261438 150000>;
 					required-opps = <&rpmhpd_opp_svs>;
 				};
 
 				opp-202000000 {
 					opp-hz = /bits/ 64 <202000000>;
+					opp-peak-kBps = <400000 300000>;
+					opp-avg-kBps = <261438 300000>;
 					required-opps = <&rpmhpd_opp_svs_l1>;
 				};
 			};
@@ -3807,8 +3848,9 @@
 			resets = <&gcc GCC_USB30_PRIM_BCR>;
 
 			interconnects = <&aggre1_noc MASTER_USB3 0 &mc_virt SLAVE_EBI_CH0 0>,
-					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3 0>;
-			interconnect-names = "usb-ddr", "apps-usb";
+					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3 0>,
+					<&aggre1_noc MASTER_USB3 0 &config_noc SLAVE_IPA_CFG 0>;
+			interconnect-names = "usb-ddr", "apps-usb", "usb-ipa";
 
 			usb_1_dwc3: usb@a600000 {
 				compatible = "snps,dwc3";
@@ -3887,8 +3929,9 @@
 			resets = <&gcc GCC_USB30_SEC_BCR>;
 
 			interconnects = <&aggre1_noc MASTER_USB3_1 0 &mc_virt SLAVE_EBI_CH0 0>,
-					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3_1 0>;
-			interconnect-names = "usb-ddr", "apps-usb";
+					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3_1 0>,
+					<&aggre1_noc MASTER_USB3_1 0 &config_noc SLAVE_IPA_CFG 0>;
+			interconnect-names = "usb-ddr", "apps-usb", "usb-ipa";
 
 			usb_2_dwc3: usb@a800000 {
 				compatible = "snps,dwc3";

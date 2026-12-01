@@ -2062,6 +2062,13 @@
 };
 
 &i2c0 {
+	interconnects = <&qup_virt MASTER_QUP_CORE_0 0
+			 &qup_virt SLAVE_QUP_CORE_0 0>,
+			<&gem_noc MASTER_AMPSS_M0 0
+			 &config_noc SLAVE_QUP_0 0>,
+			<&aggre1_noc MASTER_QUP_0 0
+			 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 	status = "okay";
 
 	qi_receiver: wireless-receiver@61 {
@@ -2077,6 +2084,13 @@
 };
 
 &i2c4 {
+	interconnects = <&qup_virt MASTER_QUP_CORE_0 0
+			 &qup_virt SLAVE_QUP_CORE_0 0>,
+			<&gem_noc MASTER_AMPSS_M0 0
+			 &config_noc SLAVE_QUP_0 0>,
+			<&aggre1_noc MASTER_QUP_0 0
+			 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 	status = "okay";
 
 	smb1355_pmic: pmic@c {
@@ -2189,6 +2203,13 @@
 };
 
 &uart13 {
+	interconnects = <&qup_virt MASTER_QUP_CORE_2 0
+			 &qup_virt SLAVE_QUP_CORE_2 0>,
+			<&gem_noc MASTER_AMPSS_M0 0
+			 &config_noc SLAVE_QUP_2 0>,
+			<&aggre2_noc MASTER_QUP_2 0
+			 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 	/delete-property/ interrupts;
 	interrupts-extended = <&intc GIC_SPI 585 IRQ_TYPE_LEVEL_HIGH>,
 			      <&tlmm 46 IRQ_TYPE_EDGE_FALLING>;
@@ -2209,6 +2230,13 @@
 };
 
 &i2c17 {
+	interconnects = <&qup_virt MASTER_QUP_CORE_2 0
+			 &qup_virt SLAVE_QUP_CORE_2 0>,
+			<&gem_noc MASTER_AMPSS_M0 0
+			 &config_noc SLAVE_QUP_2 0>,
+			<&aggre2_noc MASTER_QUP_2 0
+			 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 	status = "okay";
 	clock-frequency = <400000>;
 
@@ -2452,6 +2480,13 @@
 };
 
 &i2c9 {
+	interconnects = <&qup_virt MASTER_QUP_CORE_1 0
+			 &qup_virt SLAVE_QUP_CORE_1 0>,
+			<&gem_noc MASTER_AMPSS_M0 0
+			 &config_noc SLAVE_QUP_1 0>,
+			<&aggre2_noc MASTER_QUP_1 0
+			 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 	clock-frequency = <400000>;
 	status = "okay";
 
@@ -2473,6 +2508,13 @@
 };
 
 &i2c10 {
+	interconnects = <&qup_virt MASTER_QUP_CORE_1 0
+			 &qup_virt SLAVE_QUP_CORE_1 0>,
+			<&gem_noc MASTER_AMPSS_M0 0
+			 &config_noc SLAVE_QUP_1 0>,
+			<&aggre2_noc MASTER_QUP_1 0
+			 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "qup-core", "qup-config", "qup-memory";
 	clock-frequency = <400000>;
 	status = "okay";
 
