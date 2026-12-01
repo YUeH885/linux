@@ -115,12 +115,15 @@ properties:
     maxItems: 1
 
   interconnects:
-    maxItems: 2
+    minItems: 2
+    maxItems: 3
 
   interconnect-names:
+    minItems: 2
     items:
       - const: usb-ddr
       - const: apps-usb
+      - const: usb-ipa
 
   interrupts:
     description: |
