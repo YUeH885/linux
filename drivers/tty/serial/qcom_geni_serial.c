@@ -1505,13 +1505,12 @@ static int geni_serial_set_rate(struct geni_se *se, unsigned long baud)
 	ser_clk_cfg = SER_CLK_EN;
 	ser_clk_cfg |= clk_div << CLK_DIV_SHFT;
 
-	/*
-	 * Bump up BW vote on CPU and CORE path as driver supports FIFO mode
-	 * only.
-	 */
 	avg_bw_core = baud > 115200 ? CORE_2X_50_MHZ : CORE_2X_19_2_MHZ;
 	port->se.icc_paths[GENI_TO_CORE].avg_bw = Bps_to_icc(avg_bw_core);
 	port->se.icc_paths[CPU_TO_GENI].avg_bw = Bps_to_icc(baud);
+	if (port->dev_data->mode == GENI_SE_DMA)
+		port->se.icc_paths[GENI_TO_DDR].avg_bw = Bps_to_icc(baud);
+
 	geni_icc_set_bw(&port->se);
 
 	writel(ser_clk_cfg, uport->membase + GENI_SER_M_CLK_CFG);
