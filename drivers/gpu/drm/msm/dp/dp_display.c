@@ -441,7 +441,7 @@ static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
 			struct msm_dp_display_private, msm_dp_display);
 
 	/* A disconnect must also clear the previous receiver's audio state. */
-	if (!plugged || dp->audio_supported)
+	if (msm_dp_display->connector && (!plugged || dp->audio_supported))
 		drm_connector_hdmi_audio_plugged_notify(msm_dp_display->connector,
 							plugged);
 }

@@ -436,13 +436,27 @@ static struct platform_driver adreno_gmu_driver = {
 	},
 };
 
+static bool adreno_gmu_registered;
+static bool adreno_driver_registered;
+
 void __init adreno_register(void)
 {
+	int ret;
+
 	if (skip_gpu)
 		return;
 
-	platform_driver_register(&adreno_gmu_driver);
-	platform_driver_register(&adreno_driver);
+	ret = platform_driver_register(&adreno_gmu_driver);
+	if (ret)
+		pr_err("adreno: failed to register GMU driver: %d\n", ret);
+	else
+		adreno_gmu_registered = true;
+
+	ret = platform_driver_register(&adreno_driver);
+	if (ret)
+		pr_err("adreno: failed to register driver: %d\n", ret);
+	else
+		adreno_driver_registered = true;
 }
 
 void __exit adreno_unregister(void)
@@ -450,6 +464,12 @@ void __exit adreno_unregister(void)
 	if (skip_gpu)
 		return;
 
-	platform_driver_unregister(&adreno_driver);
-	platform_driver_unregister(&adreno_gmu_driver);
+	if (adreno_driver_registered) {
+		platform_driver_unregister(&adreno_driver);
+		adreno_driver_registered = false;
+	}
+	if (adreno_gmu_registered) {
+		platform_driver_unregister(&adreno_gmu_driver);
+		adreno_gmu_registered = false;
+	}
 }
