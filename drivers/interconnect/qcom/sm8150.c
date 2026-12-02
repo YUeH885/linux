@@ -1319,6 +1319,13 @@ static struct qcom_icc_bcm bcm_acv = {
 	.nodes = { &ebi },
 };
 
+static struct qcom_icc_bcm bcm_alc = {
+	.name = "ALC",
+	.keepalive = false,
+	.num_nodes = 1,
+	.nodes = { &ebi },
+};
+
 static struct qcom_icc_bcm bcm_mc0 = {
 	.name = "MC0",
 	.keepalive = true,
@@ -1783,6 +1790,7 @@ static const struct qcom_icc_desc sm8150_gem_noc = {
 
 static struct qcom_icc_bcm * const mc_virt_bcms[] = {
 	&bcm_acv,
+	&bcm_alc,
 	&bcm_mc0,
 };
 
