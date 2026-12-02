@@ -3579,9 +3579,6 @@ static int pm8150b_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, PTR_ERR(chip->battery),
 				     "Failed to register battery power_supply\n");
 
-	ret = devm_add_action_or_reset(chip->dev, pm8150b_stop, chip);
-	if (ret)
-		return ret;
 	chip->parallel_uncertain = true;
 	ret = pm8150b_disable_parallel(chip);
 	if (ret)
@@ -3591,6 +3588,15 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = pm8150b_init_wireless(pdev, chip);
+	if (ret)
+		return ret;
+
+	/*
+	 * Register the stop action after all power supplies (including
+	 * chip->wireless) so devm LIFO teardown cancels policy_work before any
+	 * power_supply is unregistered.
+	 */
+	ret = devm_add_action_or_reset(chip->dev, pm8150b_stop, chip);
 	if (ret)
 		return ret;
 
@@ -3739,4 +3745,6 @@ module_platform_driver(pm8150b_driver);
 
 MODULE_DESCRIPTION("Qualcomm PM8150B charger and fuel gauge driver");
 MODULE_LICENSE("GPL");
+#if IS_REACHABLE(CONFIG_CHARGER_IDTP9222)
 MODULE_IMPORT_NS("IDTP9222");
+#endif

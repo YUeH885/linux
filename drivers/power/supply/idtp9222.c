@@ -44,6 +44,8 @@ struct idtp9222 {
 	bool wpc;
 };
 
+static struct i2c_driver idtp9222_driver;
+
 struct idtp9222 *devm_idtp9222_get(struct device *dev, const char *property)
 {
 	struct device_node *node __free(device_node) =
@@ -61,6 +63,8 @@ struct idtp9222 *devm_idtp9222_get(struct device *dev, const char *property)
 	device_lock(&client->dev);
 	if (!device_is_bound(&client->dev))
 		rx = ERR_PTR(-EPROBE_DEFER);
+	else if (client->dev.driver != &idtp9222_driver.driver)
+		rx = ERR_PTR(-EINVAL);
 	else if (!device_link_add(dev, &client->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
 		rx = ERR_PTR(-ENOMEM);
 	else

@@ -157,8 +157,8 @@ static void smb1355_die_temp_work(struct work_struct *work)
 	chip->die_temp_decic = min(SMB1355_DIE_TEMP_BASE_DEGC + i,
 				   SMB1355_DIE_TEMP_MAX_DEGC) * 10;
 	if (!chip->exit_die_temp && chip->enabled && !chip->suspended)
-		schedule_delayed_work(&chip->die_temp_work,
-				      msecs_to_jiffies(SMB1355_DIE_TEMP_PERIOD_MS));
+		queue_delayed_work(system_long_wq, &chip->die_temp_work,
+				   msecs_to_jiffies(SMB1355_DIE_TEMP_PERIOD_MS));
 	mutex_unlock(&chip->lock);
 }
 
@@ -231,7 +231,7 @@ static int smb1355_enable(struct smb1355 *chip)
 	chip->enabled = true;
 	chip->exit_die_temp = false;
 	if (!chip->hw_die_temp_mitigation)
-		schedule_delayed_work(&chip->die_temp_work, 0);
+		queue_delayed_work(system_long_wq, &chip->die_temp_work, 0);
 	return 0;
 
 disable:
@@ -655,7 +655,7 @@ static int smb1355_resume(struct device *dev)
 	chip->suspended = false;
 	if (chip->enabled && !chip->hw_die_temp_mitigation) {
 		chip->exit_die_temp = false;
-		schedule_delayed_work(&chip->die_temp_work, 0);
+		queue_delayed_work(system_long_wq, &chip->die_temp_work, 0);
 	}
 	mutex_unlock(&chip->lock);
 
