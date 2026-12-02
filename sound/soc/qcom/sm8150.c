@@ -9,6 +9,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
@@ -45,6 +46,7 @@ struct sm8150_snd_data {
 	struct pinctrl_state *tert_mi2s_sleep;
 	struct pinctrl_state *sec_mi2s_active;
 	struct pinctrl_state *sec_mi2s_sleep;
+	struct mutex clk_lock;
 	unsigned int tert_mi2s_clk_count;
 	unsigned int sec_mi2s_clk_count;
 	struct q6afe_port *speaker_rx;
@@ -96,15 +98,18 @@ static int sm8150_sec_mi2s_startup(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
-	int ret;
+	int ret = 0;
 
+	mutex_lock(&data->clk_lock);
 	if (!data->sec_mi2s_clk_count && data->sec_mi2s_active) {
 		ret = pinctrl_select_state(data->pinctrl, data->sec_mi2s_active);
 		if (ret)
-			return ret;
+			goto unlock;
 	}
 	data->sec_mi2s_clk_count++;
-	return 0;
+unlock:
+	mutex_unlock(&data->clk_lock);
+	return ret;
 }
 
 static void sm8150_sec_mi2s_shutdown(struct snd_pcm_substream *substream)
@@ -114,6 +119,7 @@ static void sm8150_sec_mi2s_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	int ret;
 
+	mutex_lock(&data->clk_lock);
 	if (data->sec_mi2s_clk_count && --data->sec_mi2s_clk_count == 0) {
 		ret = snd_soc_dai_set_sysclk(cpu_dai,
 					     Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT, 0,
@@ -127,6 +133,7 @@ static void sm8150_sec_mi2s_shutdown(struct snd_pcm_substream *substream)
 					ret);
 		}
 	}
+	mutex_unlock(&data->clk_lock);
 }
 
 static int sm8150_sec_mi2s_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -158,6 +165,8 @@ static int sm8150_speaker_prepare(struct snd_pcm_substream *substream)
 		.fmt = SND_SOC_DAIFMT_BP_FP | SND_SOC_DAIFMT_NB_NF |
 		       SND_SOC_DAIFMT_I2S,
 	};
+	if (!data->speaker_feedback)
+		return -ENODEV;
 	/* TX consumes the amplifier's current/voltage slots without a host PCM. */
 	return q6afe_i2s_port_prepare(data->speaker_feedback, &config);
 }
@@ -210,7 +219,11 @@ static int sm8150_enable_route(struct snd_soc_card *card, const char *name)
 	if (!control)
 		return -ENOENT;
 	value.value.integer.value[0] = 1;
+	down_read(&card->snd_card->controls_rwsem);
 	ret = control->put(control, &value);
+	if (ret > 0)
+		snd_ctl_notify(card->snd_card, SNDRV_CTL_EVENT_MASK_VALUE, &control->id);
+	up_read(&card->snd_card->controls_rwsem);
 	if (ret < 0)
 		return ret;
 	return 0;
@@ -252,6 +265,9 @@ static int sm8150_dp_startup(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 
+	if (!data->dp_dai)
+		return -ENODEV;
+
 	return hdmi_codec_hw_constraint_eld(data->dp_dai, substream->runtime);
 }
 
@@ -262,6 +278,9 @@ static int sm8150_dp_hw_params(struct snd_pcm_substream *substream,
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	unsigned int map[8];
 	int ret;
+
+	if (!data->dp_dai)
+		return -ENODEV;
 
 	ret = hdmi_codec_get_chmap(data->dp_dai, params_channels(params), map);
 	if (ret < 0)
@@ -349,7 +368,7 @@ static void sm8150_dai_exit(struct snd_soc_pcm_runtime *rtd)
 {
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 
-	if (rtd->dai_link->id == SECONDARY_MI2S_RX) {
+	if (rtd->dai_link->id == SECONDARY_MI2S_RX && data->speaker_rx) {
 		int ret = q6afe_tfadsp_set_feedback(data->speaker_rx, NULL);
 
 		if (ret)
@@ -359,8 +378,15 @@ static void sm8150_dai_exit(struct snd_soc_pcm_runtime *rtd)
 		data->speaker_feedback = NULL;
 		data->speaker_rx = NULL;
 	}
+}
+
+static int sm8150_snd_card_remove(struct snd_soc_card *card)
+{
+	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
+
 	if (data->jack_notifier_registered) {
-		snd_soc_component_set_jack(data->wcd_component, NULL, NULL);
+		if (data->wcd_component)
+			snd_soc_component_set_jack(data->wcd_component, NULL, NULL);
 		snd_soc_jack_notifier_unregister(&data->jack, &data->jack_notifier);
 		data->jack_notifier_registered = false;
 	}
@@ -371,6 +397,7 @@ static void sm8150_dai_exit(struct snd_soc_pcm_runtime *rtd)
 	data->wcd_component = NULL;
 	data->jack_setup = false;
 	data->slim_port_setup = false;
+	return 0;
 }
 
 static int sm8150_hifi_switch_event(struct snd_soc_dapm_widget *widget,
@@ -439,12 +466,15 @@ static int sm8150_tert_mi2s_startup(struct snd_pcm_substream *substream)
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
 	int ret = 0;
 
-	if (data->tert_mi2s_active) {
+	mutex_lock(&data->clk_lock);
+	if (!data->tert_mi2s_clk_count && data->tert_mi2s_active) {
 		ret = pinctrl_select_state(data->pinctrl, data->tert_mi2s_active);
 		if (ret)
-			return ret;
+			goto unlock;
 	}
 	data->tert_mi2s_clk_count++;
+unlock:
+	mutex_unlock(&data->clk_lock);
 
 	return ret;
 }
@@ -456,6 +486,7 @@ static void sm8150_tert_mi2s_shutdown(struct snd_pcm_substream *substream)
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	mutex_lock(&data->clk_lock);
 	if (data->tert_mi2s_clk_count && --data->tert_mi2s_clk_count == 0) {
 		snd_soc_dai_set_sysclk(cpu_dai,
 				      Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT, 0,
@@ -463,6 +494,7 @@ static void sm8150_tert_mi2s_shutdown(struct snd_pcm_substream *substream)
 		if (data->tert_mi2s_sleep)
 			pinctrl_select_state(data->pinctrl, data->tert_mi2s_sleep);
 	}
+	mutex_unlock(&data->clk_lock);
 }
 
 static const struct snd_soc_ops sm8150_tert_mi2s_ops = {
@@ -783,6 +815,7 @@ static int sm8150_snd_platform_probe(struct platform_device *pdev)
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
+	mutex_init(&data->clk_lock);
 	data->hph_en0 = devm_gpiod_get_optional(dev, "hph-en0",
 						 GPIOD_OUT_LOW);
 	if (IS_ERR(data->hph_en0))
@@ -825,6 +858,7 @@ static int sm8150_snd_platform_probe(struct platform_device *pdev)
 	}
 
 	card->late_probe = sm8150_late_probe;
+	card->remove = sm8150_snd_card_remove;
 	card->driver_name = DRIVER_NAME;
 	card->dapm_widgets = sm8150_snd_widgets;
 	card->num_dapm_widgets = ARRAY_SIZE(sm8150_snd_widgets);
