@@ -197,6 +197,7 @@ static int vfe_stats_bf_roi_validate(const struct vfe_line *line,
 				     const struct v4l2_qcom_camss_bf_roi *roi)
 {
 	const struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
+	unsigned int in_width = line->dual_ife ? line->dual_left_in_w : sink->width;
 
 	if (vfe_stats_bf_roi_is_default(roi))
 		return 0;
@@ -205,10 +206,10 @@ static int vfe_stats_bf_roi_validate(const struct vfe_line *line,
 	if (roi->left < VFE_STATS_BF_MARGIN_X || roi->top < VFE_STATS_BF_MARGIN_Y ||
 	    roi->width < VFE_STATS_BF_MIN_WIDTH || roi->height < VFE_STATS_BF_MIN_HEIGHT)
 		return -ERANGE;
-	if (sink->width < 2 * VFE_STATS_BF_MARGIN_X + VFE_STATS_BF_MIN_WIDTH ||
+	if (in_width < 2 * VFE_STATS_BF_MARGIN_X + VFE_STATS_BF_MIN_WIDTH ||
 	    sink->height < 2 * VFE_STATS_BF_MARGIN_Y + VFE_STATS_BF_MIN_HEIGHT)
 		return -EINVAL;
-	if ((u32)roi->left + roi->width > sink->width - VFE_STATS_BF_MARGIN_X ||
+	if ((u32)roi->left + roi->width > in_width - VFE_STATS_BF_MARGIN_X ||
 	    (u32)roi->top + roi->height > sink->height - VFE_STATS_BF_MARGIN_Y)
 		return -ERANGE;
 	return 0;
@@ -273,11 +274,12 @@ int vfe_17x_stats_set_bf_roi(struct vfe_line *line,
 	unsigned long flags;
 	int ret;
 
-	ret = vfe_stats_bf_roi_validate(line, roi);
-	if (ret)
-		return ret;
-
 	mutex_lock(&line->ife_config_lock);
+	ret = vfe_stats_bf_roi_validate(line, roi);
+	if (ret) {
+		mutex_unlock(&line->ife_config_lock);
+		return ret;
+	}
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	line->bf_roi = *roi;
 	if (line->output.state == VFE_OUTPUT_ON && line->stats)

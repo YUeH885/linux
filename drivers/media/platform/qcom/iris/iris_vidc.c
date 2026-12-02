@@ -687,8 +687,8 @@ static int iris_check_capture_backing(struct iris_inst *inst, struct v4l2_buffer
 {
 	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
 	struct vb2_buffer *vb;
-	struct dma_buf *dmabuf;
 	struct iris_buffer *buf;
+	unsigned int i, num_planes;
 	int ret = 0;
 
 	if (b->type != q->type || b->memory != V4L2_MEMORY_DMABUF ||
@@ -704,18 +704,22 @@ static int iris_check_capture_backing(struct iris_inst *inst, struct v4l2_buffer
 	if (!(buf->attr & BUF_ATTR_READ_ONLY))
 		goto unlock;
 
-	/* vb2 would drop the firmware's mapping if either value changes. */
-	dmabuf = dma_buf_get(b->m.planes[0].m.fd);
-	if (IS_ERR(dmabuf)) {
-		ret = PTR_ERR(dmabuf);
-		goto unlock;
+	/* vb2 would drop the firmware's mapping if any plane backing changes. */
+	num_planes = min_t(unsigned int, b->length, vb->num_planes);
+	for (i = 0; i < num_planes; i++) {
+		struct dma_buf *dmabuf = dma_buf_get(b->m.planes[i].m.fd);
+
+		if (IS_ERR(dmabuf)) {
+			ret = PTR_ERR(dmabuf);
+			goto unlock;
+		}
+		if (dmabuf != vb->planes[i].dbuf ||
+		    (b->m.planes[i].length ?: dmabuf->size) != vb->planes[i].length)
+			ret = -EBUSY;
+		dma_buf_put(dmabuf);
+		if (ret)
+			goto unlock;
 	}
-
-	if (dmabuf != vb->planes[0].dbuf ||
-	    (b->m.planes[0].length ?: dmabuf->size) != vb->planes[0].length)
-		ret = -EBUSY;
-
-	dma_buf_put(dmabuf);
 unlock:
 	mutex_unlock(&inst->lock);
 	return ret;

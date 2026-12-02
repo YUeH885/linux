@@ -10,7 +10,9 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -96,6 +98,8 @@ struct qcom_fd {
 	struct icc_path *icc_sf;
 
 	struct mutex lock;
+	struct kref refcount;
+	bool removed;
 	struct completion frame_done;
 	struct completion halt_done;
 	struct completion reset_done;
@@ -206,33 +210,14 @@ static s16 qcom_fd_decode_pose(u32 pose_idx)
 	return 0;
 }
 
-static int qcom_fd_run_detect(struct qcom_fd *fd, struct qcom_fd_detect *req)
+static int qcom_fd_run_detect(struct qcom_fd *fd, struct qcom_fd_detect *req,
+			      int size_mode, u32 hw_stride, const u8 *stage,
+			      size_t stage_size)
 {
-	int size_mode;
-	u32 hw_stride, threshold, cond, face_cnt, i;
-	const u8 __user *src;
-	u8 *dst;
+	u32 threshold, cond, face_cnt, i;
 	int ret;
 
-	size_mode = qcom_fd_size_mode(req->width, req->height);
-	if (size_mode < 0)
-		return -EINVAL;
-
-	if (!req->image_ptr || req->stride < req->width || req->stride > 4096)
-		return -EINVAL;
-
-	hw_stride = ALIGN(req->width, 16);
-	src = u64_to_user_ptr(req->image_ptr);
-	dst = fd->image_cpu;
-
-	for (i = 0; i < req->height; i++) {
-		if (copy_from_user(dst + i * hw_stride, src + i * req->stride,
-				   req->width))
-			return -EFAULT;
-		if (hw_stride > req->width)
-			memset(dst + i * hw_stride + req->width, 0,
-			       hw_stride - req->width);
-	}
+	memcpy(fd->image_cpu, stage, stage_size);
 
 	/* Ensure coherent writes hit RAM before DMA fetches the Y plane. */
 	dma_wmb();
@@ -307,10 +292,41 @@ out_put:
 	return ret;
 }
 
-static long qcom_fd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static void qcom_fd_free(struct kref *kref)
+{
+	struct qcom_fd *fd = container_of(kref, struct qcom_fd, refcount);
+
+	kfree(fd);
+}
+
+static void qcom_fd_put_action(void *data)
+{
+	struct qcom_fd *fd = data;
+
+	kref_put(&fd->refcount, qcom_fd_free);
+}
+
+static int qcom_fd_open(struct inode *inode, struct file *file)
 {
 	struct qcom_fd *fd = container_of(file->private_data,
 					  struct qcom_fd, miscdev);
+
+	kref_get(&fd->refcount);
+	file->private_data = fd;
+	return 0;
+}
+
+static int qcom_fd_release(struct inode *inode, struct file *file)
+{
+	struct qcom_fd *fd = file->private_data;
+
+	kref_put(&fd->refcount, qcom_fd_free);
+	return 0;
+}
+
+static long qcom_fd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct qcom_fd *fd = file->private_data;
 	void __user *uarg = (void __user *)arg;
 
 	switch (cmd) {
@@ -327,7 +343,11 @@ static long qcom_fd_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	}
 	case QCOM_FD_IOC_DETECT: {
 		struct qcom_fd_detect *req;
-		int ret;
+		const u8 __user *src;
+		u8 *stage;
+		size_t stage_size;
+		u32 hw_stride, i;
+		int size_mode, ret;
 
 		req = kzalloc(sizeof(*req), GFP_KERNEL);
 		if (!req)
@@ -338,9 +358,45 @@ static long qcom_fd_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -EFAULT;
 		}
 
+		size_mode = qcom_fd_size_mode(req->width, req->height);
+		if (size_mode < 0 || !req->image_ptr ||
+		    req->stride < req->width || req->stride > 4096) {
+			kfree(req);
+			return -EINVAL;
+		}
+
+		hw_stride = ALIGN(req->width, 16);
+		stage_size = (size_t)hw_stride * req->height;
+		stage = kvmalloc(stage_size, GFP_KERNEL);
+		if (!stage) {
+			kfree(req);
+			return -ENOMEM;
+		}
+
+		/* Copy user image pages outside fd->lock to avoid faulting while locked. */
+		src = u64_to_user_ptr(req->image_ptr);
+		for (i = 0; i < req->height; i++) {
+			if (copy_from_user(stage + (size_t)i * hw_stride,
+					   src + (size_t)i * req->stride,
+					   req->width)) {
+				kvfree(stage);
+				kfree(req);
+				return -EFAULT;
+			}
+			if (hw_stride > req->width)
+				memset(stage + (size_t)i * hw_stride + req->width, 0,
+				       hw_stride - req->width);
+		}
+
 		mutex_lock(&fd->lock);
-		ret = qcom_fd_run_detect(fd, req);
+		if (fd->removed)
+			ret = -ENODEV;
+		else
+			ret = qcom_fd_run_detect(fd, req, size_mode, hw_stride,
+						 stage, stage_size);
 		mutex_unlock(&fd->lock);
+
+		kvfree(stage);
 
 		if (!ret && copy_to_user(uarg, req, sizeof(*req)))
 			ret = -EFAULT;
@@ -355,6 +411,8 @@ static long qcom_fd_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 static const struct file_operations qcom_fd_fops = {
 	.owner = THIS_MODULE,
+	.open = qcom_fd_open,
+	.release = qcom_fd_release,
 	.unlocked_ioctl = qcom_fd_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
@@ -427,9 +485,14 @@ static int qcom_fd_probe(struct platform_device *pdev)
 	struct qcom_fd *fd;
 	int i, ret;
 
-	fd = devm_kzalloc(dev, sizeof(*fd), GFP_KERNEL);
+	fd = kzalloc_obj(*fd);
 	if (!fd)
 		return -ENOMEM;
+
+	kref_init(&fd->refcount);
+	ret = devm_add_action_or_reset(dev, qcom_fd_put_action, fd);
+	if (ret)
+		return ret;
 
 	fd->dev = dev;
 	mutex_init(&fd->lock);
@@ -510,9 +573,9 @@ static int qcom_fd_probe(struct platform_device *pdev)
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 
-	dev_info(dev, "Qualcomm FD hardware core %#x wrapper %#x (dma img=%pad work=%pad res=%pad)\n",
-		 fd->core_version, fd->wrapper_version,
-		 &fd->image_dma, &fd->work_dma, &fd->result_dma);
+	dev_dbg(dev, "Qualcomm FD hardware core %#x wrapper %#x (dma img=%pad work=%pad res=%pad)\n",
+		fd->core_version, fd->wrapper_version,
+		&fd->image_dma, &fd->work_dma, &fd->result_dma);
 
 	fd->miscdev.minor = MISC_DYNAMIC_MINOR;
 	fd->miscdev.name = "qcom-fd";
@@ -528,6 +591,9 @@ static int qcom_fd_probe(struct platform_device *pdev)
 err_pm:
 	pm_runtime_dont_use_autosuspend(dev);
 	pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev))
+		qcom_fd_runtime_suspend(dev);
+	pm_runtime_set_suspended(dev);
 	return ret;
 }
 
@@ -536,6 +602,9 @@ static void qcom_fd_remove(struct platform_device *pdev)
 	struct qcom_fd *fd = platform_get_drvdata(pdev);
 
 	misc_deregister(&fd->miscdev);
+	mutex_lock(&fd->lock);
+	fd->removed = true;
+	mutex_unlock(&fd->lock);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	if (!pm_runtime_status_suspended(&pdev->dev))

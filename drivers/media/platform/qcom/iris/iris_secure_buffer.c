@@ -148,9 +148,13 @@ void iris_secure_buffer_free(struct iris_core *core, struct iris_buffer *buffer)
 
 static int iris_cp_probe(struct platform_device *pdev)
 {
-	const struct tz_cp_config *config = sm8150_data.tz_cp_config_data;
+	const struct iris_platform_data *pdata = of_device_get_match_data(&pdev->dev);
+	const struct tz_cp_config *config = pdata ? pdata->tz_cp_config_data : NULL;
 	struct iris_cp_context *context;
 	int ret;
+
+	if (!config)
+		return -EINVAL;
 
 	context = devm_kzalloc(&pdev->dev, sizeof(*context), GFP_KERNEL);
 	if (!context)
@@ -205,7 +209,7 @@ static void iris_cp_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id iris_cp_match[] = {
-	{ .compatible = "qcom,sm8150-iris-cp-nonpixel" },
+	{ .compatible = "qcom,sm8150-iris-cp-nonpixel", .data = &sm8150_data },
 	{ }
 };
 
