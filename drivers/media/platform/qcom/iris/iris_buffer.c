@@ -605,6 +605,11 @@ int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	int ret;
 
+	if (buf->attr & BUF_ATTR_READ_ONLY) {
+		buf->attr |= BUF_ATTR_DEFERRED;
+		return 0;
+	}
+
 	ret = hfi_ops->session_queue_buf(inst, buf);
 	if (ret)
 		return ret;

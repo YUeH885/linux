@@ -22,7 +22,7 @@ int iris_vb2_buffer_to_driver(struct vb2_buffer *vb2, struct iris_buffer *buf)
 	buf->data_size = vb2->planes[0].bytesused - vb2->planes[0].data_offset;
 	buf->flags = vbuf->flags;
 	buf->timestamp = vb2->timestamp;
-	buf->attr = 0;
+	buf->attr &= BUF_ATTR_READ_ONLY;
 
 	return 0;
 }

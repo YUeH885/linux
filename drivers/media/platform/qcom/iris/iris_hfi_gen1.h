@@ -19,6 +19,7 @@ struct iris_inst_hfi_gen1 {
 	struct hfi_buffer_requirements buffer_requirements[HFI_BUFFER_INTERNAL_RECON + 1];
 	struct completion initial_src_change;
 	bool output_stopping;
+	bool primary_output;
 	u8 *initial_hdr;
 	size_t initial_hdr_size;
 	void *merged_input_kvaddr;

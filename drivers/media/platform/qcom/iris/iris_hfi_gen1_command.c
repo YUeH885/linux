@@ -52,7 +52,7 @@ u32 iris_hfi_gen1_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type 
 
 	size = inst_hfi->buffer_requirements[hfi_type].size;
 	if (type == BUF_DPB)
-		return max(size, iris_vpu_buf_size(inst, type));
+		return max_t(u32, size, iris_get_buffer_size(inst, type));
 
 	return size;
 }
@@ -62,6 +62,9 @@ u32 iris_hfi_gen1_get_buffer_count(struct iris_inst *inst, enum iris_buffer_type
 	struct iris_inst_hfi_gen1 *inst_hfi = to_iris_inst_hfi_gen1(inst);
 	struct hfi_buffer_requirements *req;
 	u32 hfi_type, count;
+
+	if (type == BUF_DPB && inst_hfi->primary_output)
+		return 0;
 
 	hfi_type = type == BUF_DPB ? HFI_BUFFER_OUTPUT : iris_hfi_gen1_buf_type_from_driver(type);
 	if (hfi_type > HFI_BUFFER_INTERNAL_RECON)
@@ -342,6 +345,23 @@ static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 	return iris_wait_for_session_response(inst, false);
 }
 
+static void iris_hfi_gen1_clear_capture_refs(struct iris_inst *inst)
+{
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	unsigned int index;
+
+	for (index = 0; index < q->max_num_buffers; index++) {
+		struct vb2_buffer *vb = vb2_get_buffer(q, index);
+		struct iris_buffer *buf;
+
+		if (!vb)
+			continue;
+
+		buf = to_iris_buffer(to_vb2_v4l2_buffer(vb));
+		buf->attr &= ~BUF_ATTR_READ_ONLY;
+	}
+}
+
 static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 {
 	struct iris_inst_hfi_gen1 *inst_hfi_gen1 = to_iris_inst_hfi_gen1(inst);
@@ -401,6 +421,8 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
 						 VB2_BUF_STATE_ERROR);
 		}
+		if (!ret && inst_hfi_gen1->primary_output)
+			iris_hfi_gen1_clear_capture_refs(inst);
 	} else {
 		if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			reinit_completion(&inst->completion);
@@ -662,7 +684,8 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 	op_pkt.offset = buf->data_offset;
 	op_pkt.data = 0;
 
-	if (buf->type == BUF_OUTPUT && iris_split_mode_enabled(inst))
+	if (inst->domain == DECODER && buf->type == BUF_OUTPUT &&
+	    !to_iris_inst_hfi_gen1(inst)->primary_output)
 		op_pkt.stream_id = 1;
 	else
 		op_pkt.stream_id = 0;
@@ -1209,10 +1232,13 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 		if (ret)
 			return ret;
 	}
-	if (inst->domain == DECODER)
+	if (inst->domain == DECODER) {
+		if (to_iris_inst_hfi_gen1(inst)->primary_output)
+			return 0;
 		fs.buffer_type = HFI_BUFFER_OUTPUT2;
-	else
+	} else {
 		fs.buffer_type = HFI_BUFFER_OUTPUT;
+	}
 	fs.width = inst->fmt_dst->fmt.pix_mp.width;
 	fs.height = inst->fmt_dst->fmt.pix_mp.height;
 
@@ -1255,7 +1281,7 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
 	pixelformat = inst->domain == DECODER ? inst->fmt_dst->fmt.pix_mp.pixelformat :
 		inst->fmt_src->fmt.pix_mp.pixelformat;
 
-	if (inst->domain == DECODER && iris_split_mode_enabled(inst)) {
+	if (inst->domain == DECODER) {
 		fmt.buffer_type = HFI_BUFFER_OUTPUT;
 		fmt.format = iris_fmt_is_10bit(pixelformat) ?
 			HFI_COLOR_FORMAT_YUV420_TP10_UBWC : HFI_COLOR_FORMAT_NV12_UBWC;
@@ -1264,7 +1290,7 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
 			return ret;
 		fmt.buffer_type = HFI_BUFFER_OUTPUT2;
 	} else {
-		fmt.buffer_type = inst->domain == DECODER ? HFI_BUFFER_OUTPUT : HFI_BUFFER_INPUT;
+		fmt.buffer_type = HFI_BUFFER_INPUT;
 	}
 
 	fmt.format = iris_hfi_gen1_raw_format(pixelformat);
@@ -1303,6 +1329,15 @@ static int iris_hfi_gen1_set_format_constraints(struct iris_inst *inst, u32 plan
 	return hfi_gen1_set_property(inst, ptype, &pconstraint, sizeof(pconstraint));
 }
 
+static bool iris_hfi_gen1_config_split_mode(struct iris_inst *inst, u32 plane)
+{
+	/* Use the current port when starting or restarting the coded queue. */
+	if (V4L2_TYPE_IS_OUTPUT(plane))
+		return !to_iris_inst_hfi_gen1(inst)->primary_output;
+
+	return iris_split_mode_enabled(inst);
+}
+
 static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 {
 	u32 ptype = HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL;
@@ -1320,7 +1355,7 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 		return ret;
 
 	if (inst->domain == DECODER) {
-		if (iris_split_mode_enabled(inst)) {
+		if (iris_hfi_gen1_config_split_mode(inst, plane)) {
 			buf_count.type = HFI_BUFFER_OUTPUT;
 			buf_count.count_actual = VIDEO_MAX_FRAME;
 			buf_count.count_min_host = VIDEO_MAX_FRAME;
@@ -1348,8 +1383,20 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 		} else {
 			buf_count.type = HFI_BUFFER_OUTPUT;
-			buf_count.count_actual = VIDEO_MAX_FRAME;
-			buf_count.count_min_host = VIDEO_MAX_FRAME;
+			if (inst->core->iris_firmware_data->hfi_4xx) {
+				struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+				struct iris_inst_hfi_gen1 *hfi = to_iris_inst_hfi_gen1(inst);
+				u32 minimum = inst->fw_min_count ? inst->fw_min_count :
+					hfi->buffer_requirements[HFI_BUFFER_OUTPUT].hold_count;
+
+				buf_count.count_actual = V4L2_TYPE_IS_OUTPUT(plane) ?
+					VIDEO_MAX_FRAME : vb2_get_num_buffers(q);
+				if (buf_count.count_actual < minimum)
+					return -EINVAL;
+			} else {
+				buf_count.count_actual = VIDEO_MAX_FRAME;
+			}
+			buf_count.count_min_host = buf_count.count_actual;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 		}
@@ -1369,35 +1416,28 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 
 static int iris_hfi_gen1_set_multistream(struct iris_inst *inst, u32 plane)
 {
-	u32 ptype = HFI_PROPERTY_PARAM_VDEC_MULTI_STREAM;
-	struct hfi_multi_stream multi = {0};
+	struct iris_inst_hfi_gen1 *hfi = to_iris_inst_hfi_gen1(inst);
+	const u32 ptype = HFI_PROPERTY_PARAM_VDEC_MULTI_STREAM;
+	bool split = iris_hfi_gen1_config_split_mode(inst, plane);
+	struct hfi_multi_stream multi = {
+		.buffer_type = HFI_BUFFER_OUTPUT,
+		.enable = !split,
+	};
 	int ret;
 
-	if (iris_split_mode_enabled(inst)) {
-		multi.buffer_type = HFI_BUFFER_OUTPUT;
-		multi.enable = 0;
+	if (V4L2_TYPE_IS_CAPTURE(plane) && hfi->primary_output == !split)
+		return 0;
 
-		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
-		if (ret)
-			return ret;
+	ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+	if (ret)
+		return ret;
 
-		multi.buffer_type = HFI_BUFFER_OUTPUT2;
-		multi.enable = 1;
+	multi.buffer_type = HFI_BUFFER_OUTPUT2;
+	multi.enable = split;
 
-		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
-	} else {
-		multi.buffer_type = HFI_BUFFER_OUTPUT;
-		multi.enable = 1;
-
-		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
-		if (ret)
-			return ret;
-
-		multi.buffer_type = HFI_BUFFER_OUTPUT2;
-		multi.enable = 0;
-
-		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
-	}
+	ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+	if (!ret)
+		hfi->primary_output = !split;
 
 	return ret;
 }
@@ -1416,33 +1456,20 @@ static int iris_hfi_gen1_set_bufsize(struct iris_inst *inst, u32 plane)
 			return ret;
 	}
 
-	if (iris_split_mode_enabled(inst)) {
-		bufsz.type = HFI_BUFFER_OUTPUT;
+	bufsz.type = HFI_BUFFER_OUTPUT;
+	bufsz.size = inst->buffers[BUF_OUTPUT].size;
+	if (inst->domain == DECODER && iris_hfi_gen1_config_split_mode(inst, plane))
 		bufsz.size = inst->core->iris_firmware_desc->get_vpu_buffer_size(inst, BUF_DPB);
 
-		ret = hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
-		if (ret)
-			return ret;
+	ret = hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
+	if (ret)
+		return ret;
 
-		bufsz.type = HFI_BUFFER_OUTPUT2;
-		bufsz.size = inst->buffers[BUF_OUTPUT].size;
+	/* Firmware validates the secondary size even with its port disabled. */
+	bufsz.type = HFI_BUFFER_OUTPUT2;
+	bufsz.size = inst->domain == DECODER ? inst->buffers[BUF_OUTPUT].size : 0;
 
-		ret = hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
-	} else {
-		bufsz.type = HFI_BUFFER_OUTPUT;
-		bufsz.size = inst->buffers[BUF_OUTPUT].size;
-
-		ret = hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
-		if (ret)
-			return ret;
-
-		bufsz.type = HFI_BUFFER_OUTPUT2;
-		bufsz.size = 0;
-
-		ret = hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
-	}
-
-	return ret;
+	return hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
 }
 
 static int iris_hfi_gen1_set_frame_rate(struct iris_inst *inst, u32 plane)

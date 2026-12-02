@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/dma-buf.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -682,6 +683,84 @@ static const struct vb2_ops iris_vb2_ops = {
 	.buf_queue                      = iris_vb2_buf_queue,
 };
 
+static int iris_check_capture_backing(struct iris_inst *inst, struct v4l2_buffer *b)
+{
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct vb2_buffer *vb;
+	struct dma_buf *dmabuf;
+	struct iris_buffer *buf;
+	int ret = 0;
+
+	if (b->type != q->type || b->memory != V4L2_MEMORY_DMABUF ||
+	    !b->m.planes || !b->length)
+		return 0;
+
+	mutex_lock(&inst->lock);
+	vb = vb2_get_buffer(q, b->index);
+	if (!vb)
+		goto unlock;
+
+	buf = to_iris_buffer(to_vb2_v4l2_buffer(vb));
+	if (!(buf->attr & BUF_ATTR_READ_ONLY))
+		goto unlock;
+
+	/* vb2 would drop the firmware's mapping if either value changes. */
+	dmabuf = dma_buf_get(b->m.planes[0].m.fd);
+	if (IS_ERR(dmabuf)) {
+		ret = PTR_ERR(dmabuf);
+		goto unlock;
+	}
+
+	if (dmabuf != vb->planes[0].dbuf ||
+	    (b->m.planes[0].length ?: dmabuf->size) != vb->planes[0].length)
+		ret = -EBUSY;
+
+	dma_buf_put(dmabuf);
+unlock:
+	mutex_unlock(&inst->lock);
+	return ret;
+}
+
+static int iris_dec_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
+{
+	int ret = iris_check_capture_backing(iris_get_inst(file), b);
+
+	return ret ?: v4l2_m2m_ioctl_qbuf(file, fh, b);
+}
+
+static int iris_dec_prepare_buf(struct file *file, void *fh, struct v4l2_buffer *b)
+{
+	int ret = iris_check_capture_backing(iris_get_inst(file), b);
+
+	return ret ?: v4l2_m2m_ioctl_prepare_buf(file, fh, b);
+}
+
+static int iris_dec_remove_bufs(struct file *file, void *fh, struct v4l2_remove_buffers *b)
+{
+	struct iris_inst *inst = iris_get_inst(file);
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	unsigned int i;
+
+	if (b->type != q->type)
+		return v4l2_m2m_ioctl_remove_bufs(file, fh, b);
+
+	if (b->count > q->max_num_buffers || b->index > q->max_num_buffers - b->count)
+		return -EINVAL;
+
+	mutex_lock(&inst->lock);
+	for (i = b->index; i < b->index + b->count; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+		if (vb && to_iris_buffer(to_vb2_v4l2_buffer(vb))->attr & BUF_ATTR_READ_ONLY) {
+			mutex_unlock(&inst->lock);
+			return -EBUSY;
+		}
+	}
+	mutex_unlock(&inst->lock);
+
+	return v4l2_m2m_ioctl_remove_bufs(file, fh, b);
+}
+
 static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_dec = {
 	.vidioc_enum_fmt_vid_cap        = iris_enum_fmt,
 	.vidioc_enum_fmt_vid_out        = iris_enum_fmt,
@@ -695,11 +774,11 @@ static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_dec = {
 	.vidioc_reqbufs                 = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf                = v4l2_m2m_ioctl_querybuf,
 	.vidioc_create_bufs             = v4l2_m2m_ioctl_create_bufs,
-	.vidioc_prepare_buf             = v4l2_m2m_ioctl_prepare_buf,
+	.vidioc_prepare_buf             = iris_dec_prepare_buf,
 	.vidioc_expbuf                  = v4l2_m2m_ioctl_expbuf,
-	.vidioc_qbuf                    = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf                    = iris_dec_qbuf,
 	.vidioc_dqbuf                   = v4l2_m2m_ioctl_dqbuf,
-	.vidioc_remove_bufs             = v4l2_m2m_ioctl_remove_bufs,
+	.vidioc_remove_bufs             = iris_dec_remove_bufs,
 	.vidioc_querycap                = iris_querycap,
 	.vidioc_g_selection             = iris_g_selection,
 	.vidioc_subscribe_event         = iris_subscribe_event,

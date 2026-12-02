@@ -56,6 +56,7 @@ enum iris_buffer_type {
  * BUF_ATTR_QUEUED: buffers submitted to firmware.
  * BUF_ATTR_DEQUEUED: buffers received from firmware.
  * BUF_ATTR_BUFFER_DONE: buffers sent back to vb2.
+ * BUF_ATTR_READ_ONLY: capture buffer still held as a firmware reference.
  */
 enum iris_buffer_attributes {
 	BUF_ATTR_DEFERRED		= BIT(0),
@@ -63,6 +64,7 @@ enum iris_buffer_attributes {
 	BUF_ATTR_QUEUED			= BIT(2),
 	BUF_ATTR_DEQUEUED		= BIT(3),
 	BUF_ATTR_BUFFER_DONE		= BIT(4),
+	BUF_ATTR_READ_ONLY		= BIT(5),
 };
 
 /**

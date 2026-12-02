@@ -504,4 +504,5 @@ static void __exit iris_exit(void)
 }
 module_exit(iris_exit);
 MODULE_DESCRIPTION("Qualcomm iris video driver");
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL");

@@ -371,6 +371,40 @@ iris_hfi_gen1_event_session_error(struct iris_inst *inst, struct hfi_msg_event_n
 	}
 }
 
+static void iris_hfi_gen1_release_buffer_ref(struct iris_inst *inst,
+					    const struct hfi_msg_event_notify_pkt *pkt)
+{
+	const struct hfi_msg_event_release_buffer_ref_pkt *ref =
+		(const void *)pkt->ext_event_data;
+	struct iris_inst_hfi_gen1 *hfi = to_iris_inst_hfi_gen1(inst);
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct iris_buffer *buf;
+	struct vb2_buffer *vb;
+
+	if (pkt->shdr.hdr.size < sizeof(*pkt) + sizeof(*ref))
+		return;
+
+	vb = vb2_get_buffer(q, ref->output_tag);
+	if (!vb)
+		return;
+
+	buf = to_iris_buffer(to_vb2_v4l2_buffer(vb));
+	if (!(buf->attr & BUF_ATTR_READ_ONLY) ||
+	    lower_32_bits(buf->device_addr) != ref->packet_buffer)
+		return;
+
+	buf->attr &= ~BUF_ATTR_READ_ONLY;
+	if (!(buf->attr & BUF_ATTR_DEFERRED) || hfi->output_stopping ||
+	    inst->flush_responses_pending || inst->state != IRIS_INST_STREAMING ||
+	    iris_drc_pending(inst))
+		return;
+
+	if (iris_queue_buffer(inst, buf)) {
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+		iris_vb2_queue_error(inst);
+	}
+}
+
 static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_event_notify_pkt *pkt = packet;
@@ -381,6 +415,10 @@ static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *pac
 		break;
 	case HFI_EVENT_SESSION_SEQUENCE_CHANGED:
 		iris_hfi_gen1_event_seq_changed(inst, pkt);
+		break;
+	case HFI_EVENT_RELEASE_BUFFER_REFERENCE:
+		if (!inst->closing && inst->m2m_ctx && to_iris_inst_hfi_gen1(inst)->primary_output)
+			iris_hfi_gen1_release_buffer_ref(inst, pkt);
 		break;
 	default:
 		break;
@@ -547,6 +585,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct v4l2_m2m_buffer *m2m_buffer, *n;
 	struct hfi_session_flush_pkt flush_pkt;
+	bool primary_output = to_iris_inst_hfi_gen1(inst)->primary_output;
 	u32 timestamp_hi;
 	u32 timestamp_lo;
 	struct iris_core *core = inst->core;
@@ -598,8 +637,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 		iris_inst_sub_state_change_drain_last(inst);
 	}
 
-	if (iris_split_mode_enabled(inst) && inst->domain == DECODER &&
-	    uncom_pkt->stream_id == 0) {
+	if (inst->domain == DECODER && !primary_output && uncom_pkt->stream_id == 0) {
 		buffers = &inst->buffers[BUF_DPB];
 		if (!buffers)
 			goto error;
@@ -623,8 +661,9 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 			if (!(buf->attr & BUF_ATTR_QUEUED))
 				continue;
 
-			found = (buf->index == output_tag &&
-				 buf->data_offset == offset);
+			found = buf->index == output_tag && buf->data_offset == offset &&
+				(!primary_output ||
+				 lower_32_bits(buf->device_addr) == uncom_pkt->packet_buffer);
 
 			if (found)
 				break;
@@ -643,7 +682,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 		timestamp_us = timestamp_hi;
 		timestamp_us = (timestamp_us << 32) | timestamp_lo;
 	} else {
-		if (inst->domain == DECODER && uncom_pkt->stream_id == 1 &&
+		if (inst->domain == DECODER && uncom_pkt->stream_id == !primary_output &&
 		    !inst->last_buffer_dequeued) {
 			if (iris_drc_pending(inst) || iris_drain_pending(inst)) {
 				flags |= V4L2_BUF_FLAG_LAST;
@@ -687,6 +726,9 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 
 	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
 		flags |= V4L2_BUF_FLAG_ERROR;
+
+	if (primary_output && hfi_flags & HFI_BUFFERFLAG_READONLY)
+		buf->attr |= BUF_ATTR_READ_ONLY;
 
 	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) {
 		if (inst->domain == DECODER && buf->type == BUF_OUTPUT &&

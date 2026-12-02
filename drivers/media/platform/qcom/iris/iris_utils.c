@@ -34,6 +34,12 @@ int iris_get_mbpf(struct iris_inst *inst)
 
 bool iris_split_mode_enabled(struct iris_inst *inst)
 {
+	/* The SM8150 VP9 secondary output can corrupt TP10 luma metadata. */
+	if (inst->core->iris_firmware_data->hfi_4xx &&
+	    inst->codec == V4L2_PIX_FMT_VP9 &&
+	    inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC10C)
+		return false;
+
 	return inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 ||
 		inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C ||
 		inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ||
