@@ -1383,6 +1383,14 @@
 		drive-strength = <2>;
 		bias-pull-down;
 	};
+
+	es9218_reset_default: es9218-reset-default-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
 };
 
 &cci0 {
@@ -1748,6 +1756,24 @@
 		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 		drive-push-pull;
 		output-high;
+	};
+
+	es9218_power_default: es9218-power-default-state {
+		pins = "gpio10";
+		function = "normal";
+		output-low;
+		bias-pull-down;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		power-source = <1>;
+	};
+
+	es9218_mode_default: es9218-mode-default-state {
+		pins = "gpio9";
+		function = "normal";
+		output-low;
+		bias-pull-down;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		power-source = <1>;
 	};
 };
 
@@ -2127,9 +2153,7 @@
 			wakeup-source;
 		};
 	};
-};
 
-&i2c4 {
 	sma6101: amplifier@1e {
 		compatible = "siliconmitus,sma6101";
 		reg = <0x1e>;
@@ -2304,36 +2328,6 @@
 
 &mdss_dp_out {
 	data-lanes = <0 1>;
-};
-
-&pm8150_gpios {
-	es9218_power_default: es9218-power-default-state {
-		pins = "gpio10";
-		function = "normal";
-		output-low;
-		bias-pull-down;
-		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
-		power-source = <1>;
-	};
-
-	es9218_mode_default: es9218-mode-default-state {
-		pins = "gpio9";
-		function = "normal";
-		output-low;
-		bias-pull-down;
-		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
-		power-source = <1>;
-	};
-};
-
-&tlmm {
-	es9218_reset_default: es9218-reset-default-state {
-		pins = "gpio24";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-disable;
-		output-low;
-	};
 };
 
 &q6asmdai {
