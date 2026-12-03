@@ -229,11 +229,11 @@ struct fastrpc_iova_alias {
 };
 
 struct fastrpc_buf {
-	struct fastrpc_user *fl;
 	struct dma_buf *dmabuf;
 	struct device *dev;
 	void *virt;
-	dma_addr_t dma_addr;
+	dma_addr_t dma_handle;
+	dma_addr_t dma_addr; /* DSP address, including the session SID if present */
 	struct fastrpc_iova_alias alias;
 	u64 size;
 	/* Lock for dma buf attachments */
@@ -377,14 +377,6 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
-
-/* Extract SMMU PA from consolidated IOVA */
-static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
-{
-	if (!cctx->soc_data->sid_pos)
-		return iova;
-	return iova & GENMASK_ULL(cctx->soc_data->sid_pos - 1, 0);
-}
 
 /*
  * Prepare the consolidated iova to send to DSP by prepending the SID
@@ -545,13 +537,14 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 		return;
 
 	fastrpc_unmap_iova_alias(&buf->alias);
-	dma_free_coherent(buf->dev, buf->size, buf->virt,
-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
+	dma_free_coherent(buf->dev, buf->size, buf->virt, buf->dma_handle);
+	put_device(buf->dev);
+	mutex_destroy(&buf->lock);
 	kfree(buf);
 }
 
-static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
-			     u64 size, struct fastrpc_buf **obuf)
+static int __fastrpc_buf_alloc(struct device *dev, u64 size,
+			       struct fastrpc_buf **obuf)
 {
 	struct fastrpc_buf *buf;
 
@@ -563,14 +556,9 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	INIT_LIST_HEAD(&buf->node);
 	mutex_init(&buf->lock);
 
-	buf->fl = fl;
-	buf->virt = NULL;
-	buf->dma_addr = 0;
 	buf->size = size;
-	buf->dev = dev;
-	buf->raddr = 0;
 
-	buf->virt = dma_alloc_coherent(dev, buf->size, &buf->dma_addr,
+	buf->virt = dma_alloc_coherent(dev, size, &buf->dma_handle,
 				       GFP_KERNEL);
 	if (!buf->virt) {
 		mutex_destroy(&buf->lock);
@@ -578,6 +566,9 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 		return -ENOMEM;
 	}
 
+	/* An exported dma-buf can outlive its FastRPC session. */
+	buf->dev = get_device(dev);
+	buf->dma_addr = buf->dma_handle;
 	*obuf = buf;
 
 	return 0;
@@ -589,13 +580,13 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	int ret;
 	struct fastrpc_buf *buf;
 
-	ret = __fastrpc_buf_alloc(fl, dev, size, obuf);
+	ret = __fastrpc_buf_alloc(dev, size, obuf);
 	if (ret)
 		return ret;
 
 	buf = *obuf;
 
-	ret = fastrpc_map_iova_alias(fl, dev, buf->dma_addr, size, &buf->alias);
+	ret = fastrpc_map_iova_alias(fl, dev, buf->dma_handle, size, &buf->alias);
 	if (ret) {
 		fastrpc_buf_free(buf);
 		*obuf = NULL;
@@ -622,7 +613,7 @@ static int fastrpc_remote_heap_alloc(struct fastrpc_user *fl, struct device *dev
 	rdev = get_device(&fl->cctx->rpdev->dev);
 	up_read(&fl->cctx->rpdev_sem);
 
-	ret = __fastrpc_buf_alloc(fl, rdev, size, obuf);
+	ret = __fastrpc_buf_alloc(rdev, size, obuf);
 	put_device(rdev);
 
 	return ret;
@@ -906,8 +897,7 @@ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
 		return -ENOMEM;
 
 	ret = dma_get_sgtable(buffer->dev, &a->sgt, buffer->virt,
-			      fastrpc_ipa_to_dma_addr(buffer->fl->cctx, buffer->dma_addr),
-			      buffer->size);
+			      buffer->dma_handle, buffer->size);
 	if (ret < 0) {
 		dev_err(buffer->dev, "failed to get scatterlist from DMA API\n");
 		kfree(a);
@@ -956,7 +946,7 @@ static int fastrpc_mmap(struct dma_buf *dmabuf,
 	dma_resv_assert_held(dmabuf->resv);
 
 	return dma_mmap_coherent(buf->dev, vma, buf->virt,
-				 fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr), size);
+				 buf->dma_handle, size);
 }
 
 static const struct dma_buf_ops fastrpc_dma_buf_ops = {
