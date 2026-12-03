@@ -277,6 +277,17 @@ struct sdhci_msm_variant_info {
 	const struct sdhci_msm_offset *offset;
 };
 
+struct sdhci_msm_context {
+	u32 vendor_spec;
+	u32 vendor_spec3;
+	u32 vendor_caps;
+	u32 int_enable;
+	u32 signal_enable;
+	u16 host_control2;
+	u8 host_control;
+	u8 power_control;
+};
+
 struct sdhci_msm_host {
 	struct platform_device *pdev;
 	void __iomem *core_mem;	/* MSM SDCC mapped address */
@@ -302,6 +313,7 @@ struct sdhci_msm_host {
 	u32 caps_0;
 	bool mci_removed;
 	bool restore_dll_config;
+	struct sdhci_msm_context context;
 	const struct sdhci_msm_variant_ops *var_ops;
 	const struct sdhci_msm_offset *offset;
 	bool use_cdr;
@@ -1675,16 +1687,12 @@ static void sdhci_msm_dump_pwr_ctrl_regs(struct sdhci_host *host)
 		msm_host_readl(msm_host, host, msm_offset->core_pwrctl_ctl));
 }
 
-static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
+static u32 sdhci_msm_clear_pwr_irq(struct sdhci_host *host,
+				  struct sdhci_msm_host *msm_host)
 {
-	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
-	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
-	struct mmc_host *mmc = host->mmc;
-	u32 irq_status, irq_ack = 0;
-	int retry = 10, ret;
-	u32 pwr_state = 0, io_level = 0;
-	u32 config;
 	const struct sdhci_msm_offset *msm_offset = msm_host->offset;
+	u32 irq_status;
+	int retry = 10;
 
 	irq_status = msm_host_readl(msm_host, host,
 			msm_offset->core_pwrctl_status);
@@ -1714,6 +1722,22 @@ static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
 		retry--;
 		udelay(10);
 	}
+
+	return irq_status;
+}
+
+static void sdhci_msm_handle_pwr_irq(struct sdhci_host *host, int irq)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
+	const struct sdhci_msm_offset *msm_offset = msm_host->offset;
+	struct mmc_host *mmc = host->mmc;
+	u32 irq_status, irq_ack = 0;
+	u32 pwr_state = 0, io_level = 0;
+	u32 config;
+	int ret;
+
+	irq_status = sdhci_msm_clear_pwr_irq(host, msm_host);
 
 	if ((irq_status & CORE_PWRCTL_BUS_ON) && mmc->card &&
 	    !mmc->ops->get_cd(mmc)) {
@@ -2929,6 +2953,63 @@ static void sdhci_msm_remove(struct platform_device *pdev)
 		clk_disable_unprepare(msm_host->bus_clk);
 }
 
+static void sdhci_msm_save_context(struct sdhci_host *host,
+				   struct sdhci_msm_host *msm_host)
+{
+	const struct sdhci_msm_offset *offset = msm_host->offset;
+	struct sdhci_msm_context *ctx = &msm_host->context;
+	void __iomem *ioaddr = host->ioaddr;
+
+	ctx->vendor_spec = readl_relaxed(ioaddr + offset->core_vendor_spec);
+	ctx->vendor_spec3 = readl_relaxed(ioaddr + offset->core_vendor_spec3);
+	ctx->vendor_caps = readl_relaxed(ioaddr + offset->core_vendor_spec_capabilities0);
+	ctx->int_enable = sdhci_readl(host, SDHCI_INT_ENABLE);
+	ctx->signal_enable = sdhci_readl(host, SDHCI_SIGNAL_ENABLE);
+	ctx->host_control = sdhci_readb(host, SDHCI_HOST_CONTROL);
+	ctx->power_control = sdhci_readb(host, SDHCI_POWER_CONTROL);
+	ctx->host_control2 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
+}
+
+static void sdhci_msm_restore_context(struct sdhci_host *host,
+				      struct sdhci_msm_host *msm_host)
+{
+	const struct sdhci_msm_offset *offset = msm_host->offset;
+	const struct sdhci_msm_context *ctx = &msm_host->context;
+	void __iomem *ioaddr = host->ioaddr;
+	u32 irq_status, irq_ack = 0;
+
+	writel_relaxed(ctx->vendor_spec, ioaddr + offset->core_vendor_spec);
+	writel_relaxed(ctx->vendor_spec3, ioaddr + offset->core_vendor_spec3);
+	writel_relaxed(ctx->vendor_caps, ioaddr + offset->core_vendor_spec_capabilities0);
+
+	/*
+	 * CX collapse resets core_pwrctl_mask to 0, masking pwr_irq in HW.
+	 * Restore power and voltage bits without re-running regulator
+	 * handshakes, then clear and ack any latched transitions before
+	 * unmasking pwr_irq.
+	 */
+	writeb_relaxed(ctx->host_control, ioaddr + SDHCI_HOST_CONTROL);
+	writeb_relaxed(ctx->power_control, ioaddr + SDHCI_POWER_CONTROL);
+	writew_relaxed(ctx->host_control2, ioaddr + SDHCI_HOST_CONTROL2);
+	mb();
+
+	irq_status = sdhci_msm_clear_pwr_irq(host, msm_host);
+	if (irq_status & (CORE_PWRCTL_BUS_ON | CORE_PWRCTL_BUS_OFF))
+		irq_ack |= CORE_PWRCTL_BUS_SUCCESS;
+	if (irq_status & (CORE_PWRCTL_IO_LOW | CORE_PWRCTL_IO_HIGH))
+		irq_ack |= CORE_PWRCTL_IO_SUCCESS;
+	if (irq_ack)
+		msm_host_writel(msm_host, irq_ack, host, offset->core_pwrctl_ctl);
+
+	/* Ensure status clear and ack propagate before re-enabling pwr_irq. */
+	mb();
+	msm_host_writel(msm_host, INT_MASK, host, offset->core_pwrctl_mask);
+
+	__sdhci_msm_set_clock(host, msm_host->clk_rate);
+	sdhci_writel(host, ctx->int_enable, SDHCI_INT_ENABLE);
+	sdhci_writel(host, ctx->signal_enable, SDHCI_SIGNAL_ENABLE);
+}
+
 static int sdhci_msm_runtime_suspend(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
@@ -2939,6 +3020,9 @@ static int sdhci_msm_runtime_suspend(struct device *dev)
 	spin_lock_irqsave(&host->lock, flags);
 	host->runtime_suspended = true;
 	spin_unlock_irqrestore(&host->lock, flags);
+
+	if (msm_host->mci_removed)
+		sdhci_msm_save_context(host, msm_host);
 
 	/* Drop the performance vote */
 	dev_pm_opp_set_rate(dev, 0);
@@ -2954,32 +3038,48 @@ static int sdhci_msm_runtime_resume(struct device *dev)
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 	unsigned long flags;
+	bool context_lost = false;
 	int ret;
 
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(msm_host->bulk_clks),
 				       msm_host->bulk_clks);
 	if (ret)
 		return ret;
-	/*
-	 * Whenever core-clock is gated dynamically, it's needed to
-	 * restore the SDR DLL settings when the clock is ungated.
-	 */
-	if (msm_host->restore_dll_config && msm_host->clk_rate) {
-		ret = sdhci_msm_restore_sdr_dll_config(host);
-		if (ret)
-			return ret;
+
+	if (msm_host->mci_removed) {
+		/* CX collapse resets the power IRQ mask along with host state. */
+		context_lost = !msm_host_readl(msm_host, host,
+					       msm_host->offset->core_pwrctl_mask);
+		if (context_lost)
+			sdhci_msm_restore_context(host, msm_host);
 	}
 
 	dev_pm_opp_set_rate(dev, msm_host->clk_rate);
 
+	/*
+	 * Whenever core-clock is gated dynamically, it's needed to
+	 * restore the SDR DLL settings when the clock is ungated.
+	 */
+	if ((msm_host->restore_dll_config || context_lost) && msm_host->clk_rate) {
+		ret = sdhci_msm_restore_sdr_dll_config(host);
+		if (ret)
+			goto drop_opp;
+	}
+
 	ret = sdhci_msm_ice_resume(msm_host);
 	if (ret)
-		return ret;
+		goto drop_opp;
 
 	spin_lock_irqsave(&host->lock, flags);
 	host->runtime_suspended = false;
 	spin_unlock_irqrestore(&host->lock, flags);
 
+	return 0;
+
+drop_opp:
+	dev_pm_opp_set_rate(dev, 0);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+				   msm_host->bulk_clks);
 	return ret;
 }
 
