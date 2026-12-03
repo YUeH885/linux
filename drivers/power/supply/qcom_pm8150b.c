@@ -43,6 +43,11 @@ struct pm8150b_board_thermal_profile {
 	unsigned int num_trips;
 };
 
+struct pm8150b_board_data {
+	const struct pm8150b_board_thermal_profile *thermal;
+	const char *battery_model;
+};
+
 static const struct pm8150b_board_thermal_trip pm8150b_alphaplus_thermal_trips[] = {
 	{ 10000, 9000, 2600000 },
 	{ 38500, 37500, 1500000 },
@@ -59,6 +64,11 @@ static const struct pm8150b_board_thermal_profile pm8150b_alphaplus_thermal = {
 	.display_offset_mc = 4000,
 	.trips = pm8150b_alphaplus_thermal_trips,
 	.num_trips = ARRAY_SIZE(pm8150b_alphaplus_thermal_trips),
+};
+
+static const struct pm8150b_board_data pm8150b_alphaplus_board = {
+	.thermal = &pm8150b_alphaplus_thermal,
+	.battery_model = "BL-T41",
 };
 
 static int
@@ -199,7 +209,9 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FG_BATT_SOC_V1		0x4976
 #define PM8150B_FG_BATT_SOC_V2		0x4982
 #define PM8150B_FG_CC_SOC_SW_V1		0x4988
+#define PM8150B_FG_CC_SOC_V1		0x498c
 #define PM8150B_FG_CC_SOC_SW_V2		0x4994
+#define PM8150B_FG_CC_SOC_V2		0x4998
 
 #define PM8150B_FG_PROFILE_LOADED	BIT(0)
 #define PM8150B_FG_CYCLE_BUCKETS		8
@@ -412,6 +424,7 @@ struct pm8150b_charger {
 	struct iio_channel *skin_therm;
 	struct backlight_device *backlight;
 	const struct pm8150b_board_thermal_profile *board_thermal;
+	const char *battery_model;
 	unsigned int board_thermal_level;
 	struct power_supply *battery;
 	struct power_supply *parallel;
@@ -488,6 +501,7 @@ struct pm8150b_charger {
 	bool suspended;
 	int technology;
 	int charge_full_design_uah;
+	int energy_full_design_uwh;
 	struct nvmem_cell *fg_health_cell;
 	struct pm8150b_fg_health fg_health;
 	u32 fg_initial_cc_soc;
@@ -739,6 +753,27 @@ static int pm8150b_fg_read_health(struct pm8150b_charger *chip)
 	return 0;
 }
 
+static int pm8150b_fg_charge_counter(struct pm8150b_charger *chip, int *charge_uah)
+{
+	unsigned int reg;
+	__le32 raw;
+	s32 cc;
+	int ret;
+
+	if (!chip->fg_nominal_uah)
+		return -ENODATA;
+
+	reg = chip->fg_dma_alg_wait ? PM8150B_FG_CC_SOC_V1 : PM8150B_FG_CC_SOC_V2;
+	ret = pm8150b_fg_read_sram(chip, reg, &raw, sizeof(raw));
+	if (ret)
+		return ret;
+
+	cc = le32_to_cpu(raw);
+	*charge_uah = div_s64((s64)cc * chip->fg_nominal_uah, PM8150B_FG_CC_SOC_MAX);
+
+	return 0;
+}
+
 static int pm8150b_fg_begin_learning(struct pm8150b_charger *chip,
 				     unsigned int cc_reg)
 {
@@ -965,6 +1000,21 @@ static int pm8150b_fg_current(struct pm8150b_charger *chip, int *current_ua)
 		/* The FG sign is opposite to the power-supply ABI convention. */
 		*current_ua = -div_s64((s64)(s16)raw * 488281, 1000);
 	}
+
+	return ret;
+}
+
+static int pm8150b_fg_power(struct pm8150b_charger *chip, int *power_uw)
+{
+	int voltage_uv, current_ua, ret;
+
+	ret = pm8150b_fg_voltage(chip, &voltage_uv);
+	if (ret)
+		return ret;
+
+	ret = pm8150b_fg_current(chip, &current_ua);
+	if (!ret)
+		*power_uw = div_s64((s64)voltage_uv * current_ua, 1000000);
 
 	return ret;
 }
@@ -2517,10 +2567,12 @@ static enum power_supply_property pm8150b_battery_properties[] = {
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_POWER_NOW,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
@@ -2533,7 +2585,9 @@ static enum power_supply_property pm8150b_battery_properties[] = {
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_ENERGY_NOW,
 	POWER_SUPPLY_PROP_ENERGY_FULL,
 	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
 };
@@ -2576,6 +2630,11 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 			val->intval = !(reg & (PM8150B_BAT_TERMINAL_MISSING |
 						 PM8150B_BAT_THERM_MISSING));
 		return ret;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		if (!chip->battery_model)
+			return -ENODATA;
+		val->strval = chip->battery_model;
+		return 0;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = chip->technology;
 		return 0;
@@ -2585,30 +2644,41 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 		return pm8150b_fg_voltage(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return pm8150b_fg_current(chip, &val->intval);
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		return pm8150b_fg_power(chip, &val->intval);
 	case POWER_SUPPLY_PROP_TEMP:
 		return pm8150b_fg_read_temp(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		return pm8150b_fg_charge_counter(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
-		full = READ_ONCE(chip->charge_full_uah);
-		if (!full)
-			return -ENODATA;
-		ret = pm8150b_fg_capacity(chip, &val->intval, NULL);
-		if (!ret)
-			val->intval = DIV_ROUND_CLOSEST_ULL((u64)val->intval * full, 100);
-		return ret;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		val->intval = READ_ONCE(chip->charge_full_uah);
-		return val->intval ? 0 : -ENODATA;
+	case POWER_SUPPLY_PROP_ENERGY_NOW:
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
-	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 		full = READ_ONCE(chip->charge_full_uah);
 		if (!full)
 			return -ENODATA;
-		if (psp == POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN)
-			full = chip->charge_full_design_uah;
-		/* Match the charge-to-energy conversion used by UPower. */
-		val->intval = DIV_ROUND_CLOSEST_ULL((u64)full * chip->voltage_max_design_uv,
-						   1000000);
+		if (psp == POWER_SUPPLY_PROP_ENERGY_NOW ||
+		    psp == POWER_SUPPLY_PROP_ENERGY_FULL) {
+			if (chip->energy_full_design_uwh <= 0)
+				return -ENODATA;
+			full = DIV_ROUND_CLOSEST_ULL((u64)full * chip->energy_full_design_uwh,
+						     chip->charge_full_design_uah);
+		}
+		if (psp == POWER_SUPPLY_PROP_CHARGE_NOW ||
+		    psp == POWER_SUPPLY_PROP_ENERGY_NOW) {
+			int capacity;
+
+			ret = pm8150b_fg_capacity(chip, &capacity, NULL);
+			if (ret)
+				return ret;
+			val->intval = DIV_ROUND_CLOSEST_ULL((u64)capacity * full, 100);
+			return 0;
+		}
+		val->intval = full;
 		return 0;
+	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+		val->intval = chip->energy_full_design_uwh;
+		return val->intval > 0 ? 0 : -ENODATA;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		if (chip->cycle_count < 0)
 			return chip->cycle_count;
@@ -2896,6 +2966,7 @@ static int pm8150b_load_battery_info(struct pm8150b_charger *chip)
 
 	chip->technology = info->technology;
 	chip->charge_full_design_uah = info->charge_full_design_uah;
+	chip->energy_full_design_uwh = info->energy_full_design_uwh;
 	chip->voltage_max_design_uv = info->voltage_max_design_uv;
 	chip->constant_charge_current_max_ua =
 		info->constant_charge_current_max_ua;
@@ -2905,6 +2976,9 @@ static int pm8150b_load_battery_info(struct pm8150b_charger *chip)
 
 	if (chip->charge_full_design_uah <= 0 ||
 	    chip->charge_full_design_uah > INT_MAX / 100 ||
+	    (chip->energy_full_design_uwh != -EINVAL &&
+	     (chip->energy_full_design_uwh <= 0 ||
+	      chip->energy_full_design_uwh > INT_MAX / 2)) ||
 	    chip->constant_charge_current_max_ua < PM8150B_FCC_STEP_UA ||
 	    chip->constant_charge_current_max_ua > 8000000 ||
 	    chip->constant_charge_voltage_max_uv < PM8150B_FV_MIN_UV ||
@@ -3456,6 +3530,7 @@ static int pm8150b_init_wireless(struct platform_device *pdev,
 
 static int pm8150b_probe(struct platform_device *pdev)
 {
+	const struct pm8150b_board_data *board;
 	struct power_supply_config config = {};
 	struct pm8150b_charger *chip;
 	unsigned int raw;
@@ -3465,7 +3540,11 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (!chip)
 		return -ENOMEM;
 	chip->dev = &pdev->dev;
-	chip->board_thermal = of_device_get_match_data(chip->dev);
+	board = of_device_get_match_data(chip->dev);
+	if (board) {
+		chip->board_thermal = board->thermal;
+		chip->battery_model = board->battery_model;
+	}
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
 		return dev_err_probe(chip->dev, -ENODEV, "PMIC regmap not found\n");
@@ -3726,7 +3805,7 @@ static const struct dev_pm_ops pm8150b_pm_ops = {
 };
 
 static const struct of_device_id pm8150b_match_table[] = {
-	{ .compatible = "lg,alphaplus-charger", .data = &pm8150b_alphaplus_thermal },
+	{ .compatible = "lg,alphaplus-charger", .data = &pm8150b_alphaplus_board },
 	{ .compatible = "qcom,pm8150b-charger" },
 	{}
 };
