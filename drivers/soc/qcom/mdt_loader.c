@@ -5,6 +5,7 @@
  * Copyright (C) 2016 Linaro Ltd
  * Copyright (C) 2015 Sony Mobile Communications Inc
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
+ * Copyright (C) 2026 Dawid Wróbel <me@dawidwrobel.com>
  */
 
 #include <linux/cleanup.h>
@@ -66,30 +67,28 @@ static bool mdt_phdr_loadable(const struct elf32_phdr *phdr)
 	return true;
 }
 
-static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
-				      unsigned int segment, const char *fw_name,
-				      struct device *dev)
+static int mdt_load_split_segment(void *ptr, size_t size, unsigned int segment,
+				  const char *fw_name, struct device *dev)
 {
-	const struct elf32_phdr *phdr = &phdrs[segment];
 	const struct firmware *seg_fw;
-	ssize_t ret;
+	int ret;
 
-	if (strlen(fw_name) < 4)
+	if (strlen(fw_name) < 4 || segment > 99)
 		return -EINVAL;
 
 	char *seg_name __free(kfree) = kstrdup(fw_name, GFP_KERNEL);
 	if (!seg_name)
 		return -ENOMEM;
 
-	sprintf(seg_name + strlen(fw_name) - 3, "b%02d", segment);
+	sprintf(seg_name + strlen(fw_name) - 3, "b%02u", segment);
 	ret = request_firmware_into_buf(&seg_fw, seg_name, dev,
-					ptr, phdr->p_filesz);
+					ptr, size);
 	if (ret) {
-		dev_err(dev, "error %zd loading %s\n", ret, seg_name);
+		dev_err(dev, "error %d loading %s\n", ret, seg_name);
 		return ret;
 	}
 
-	if (seg_fw->size != phdr->p_filesz) {
+	if (seg_fw->size != size) {
 		dev_err(dev,
 			"failed to load segment %d from truncated file %s\n",
 			segment, seg_name);
@@ -138,6 +137,154 @@ ssize_t qcom_mdt_get_size(const struct firmware *fw)
 	return min_addr < max_addr ? max_addr - min_addr : -EINVAL;
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
+
+struct mdt_image {
+	const void *phdrs;
+	unsigned int phnum;
+	bool elf64;
+	bool split;
+};
+
+static void mdt_image_segment(const struct mdt_image *image, unsigned int seg,
+			      u64 *offset, u64 *size)
+{
+	if (image->elf64) {
+		const struct elf64_phdr *phdr = image->phdrs;
+
+		*offset = phdr[seg].p_offset;
+		*size = phdr[seg].p_filesz;
+	} else {
+		const struct elf32_phdr *phdr = image->phdrs;
+
+		*offset = phdr[seg].p_offset;
+		*size = phdr[seg].p_filesz;
+	}
+}
+
+static ssize_t mdt_image_parse(const struct firmware *fw, struct mdt_image *image)
+{
+	size_t len = fw->size;
+	unsigned int i;
+
+	if (fw->size < EI_NIDENT || memcmp(fw->data, ELFMAG, SELFMAG) ||
+	    fw->data[EI_DATA] != ELFDATA2LSB)
+		return -EINVAL;
+
+	*image = (struct mdt_image){};
+	switch (fw->data[EI_CLASS]) {
+	case ELFCLASS32: {
+		const struct elf32_hdr *hdr = (const void *)fw->data;
+
+		if (!mdt_header_valid(fw) ||
+		    !IS_ALIGNED(hdr->e_phoff, __alignof__(struct elf32_phdr)))
+			return -EINVAL;
+
+		image->phdrs = fw->data + hdr->e_phoff;
+		image->phnum = hdr->e_phnum;
+		break;
+	}
+	case ELFCLASS64: {
+		const struct elf64_hdr *hdr = (const void *)fw->data;
+
+		if (fw->size < sizeof(*hdr) ||
+		    hdr->e_phentsize != sizeof(struct elf64_phdr) ||
+		    !IS_ALIGNED(hdr->e_phoff, __alignof__(struct elf64_phdr)) ||
+		    hdr->e_phoff > fw->size ||
+		    hdr->e_phnum > (fw->size - hdr->e_phoff) / hdr->e_phentsize)
+			return -EINVAL;
+
+		image->phdrs = fw->data + hdr->e_phoff;
+		image->phnum = hdr->e_phnum;
+		image->elf64 = true;
+		break;
+	}
+	default:
+		return -EINVAL;
+	}
+
+	for (i = 0; i < image->phnum; i++) {
+		u64 offset, size;
+
+		mdt_image_segment(image, i, &offset, &size);
+		if (!size)
+			continue;
+
+		if (offset > fw->size || size > fw->size - offset)
+			image->split = true;
+		len = size > SSIZE_MAX ? SIZE_MAX : size_add(len, size);
+	}
+
+	if (!image->split)
+		len = fw->size;
+
+	return len > SSIZE_MAX ? -EFBIG : (ssize_t)len;
+}
+
+/**
+ * qcom_mdt_get_image_size() - size of the image as one contiguous blob
+ * @fw:		firmware object for the mdt file
+ *
+ * Return: size in bytes, or negative errno on failure.
+ */
+ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
+{
+	struct mdt_image image;
+
+	return mdt_image_parse(fw, &image);
+}
+EXPORT_SYMBOL_GPL(qcom_mdt_get_image_size);
+
+/**
+ * qcom_mdt_read_image() - assemble the image as one contiguous blob
+ * @dev:	device handle to associate resources with
+ * @fw:		firmware object for the mdt file
+ * @fw_name:	name of the firmware, for construction of segment file names
+ * @mem:	buffer to assemble into
+ * @mem_size:	size of @mem, at least qcom_mdt_get_image_size()
+ *
+ * QSEECOM authenticates the MDT and its segment files concatenated in
+ * program-header order. This includes the signature segment and segments
+ * whose offsets overlap.
+ *
+ * Return: number of bytes assembled, or negative errno on failure.
+ */
+ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
+			    const char *fw_name, void *mem, size_t mem_size)
+{
+	struct mdt_image image;
+	size_t off;
+	ssize_t ret;
+	unsigned int i;
+
+	ret = mdt_image_parse(fw, &image);
+	if (ret < 0)
+		return ret;
+
+	if (mem_size < (size_t)ret)
+		return -ENOSPC;
+
+	memcpy(mem, fw->data, fw->size);
+	if (!image.split)
+		return fw->size;
+
+	off = fw->size;
+	for (i = 0; i < image.phnum; i++) {
+		u64 offset, size;
+
+		mdt_image_segment(&image, i, &offset, &size);
+		if (!size)
+			continue;
+
+		ret = mdt_load_split_segment(mem + off, size, i, fw_name, dev);
+		if (ret)
+			return ret;
+
+		off += size;
+	}
+
+	return off;
+}
+EXPORT_SYMBOL_GPL(qcom_mdt_read_image);
 
 /**
  * qcom_mdt_read_metadata() - read header and metadata from mdt or mbn
@@ -215,7 +362,7 @@ void *qcom_mdt_read_metadata(const struct firmware *fw, size_t *data_len,
 		memcpy(data + ehdr_size, fw->data + hash_offset, hash_size);
 	} else {
 		/* Hash is in its own segment, beyond the loaded file */
-		ret = mdt_load_split_segment(data + ehdr_size, phdrs, hash_segment, fw_name, dev);
+		ret = mdt_load_split_segment(data + ehdr_size, hash_size, hash_segment, fw_name, dev);
 		if (ret) {
 			kfree(data);
 			return ERR_PTR(ret);
@@ -422,7 +569,7 @@ int qcom_mdt_load_no_init(struct device *dev, const struct firmware *fw,
 			memcpy(ptr, fw->data + phdr->p_offset, phdr->p_filesz);
 		} else if (phdr->p_filesz) {
 			/* Firmware not large enough, load split-out segments */
-			ret = mdt_load_split_segment(ptr, phdrs, i, fw_name, dev);
+			ret = mdt_load_split_segment(ptr, phdr->p_filesz, i, fw_name, dev);
 			if (ret)
 				break;
 		}
