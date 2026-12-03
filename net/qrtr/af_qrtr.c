@@ -122,7 +122,7 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
  * @qrtr_tx_flow: xarray of qrtr_tx_flow, keyed by node << 32 | port
  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
  * @hello_sent: hello packet send successful
- * @hello_rcvd: remote has sent a hello packet
+ * @hello_src: source node of the last remote HELLO, or QRTR_EP_NID_AUTO
  * @rx_queue: receive queue
  * @item: list item for broadcast list
  * @say_hello: delayed work for sending hello packet
@@ -137,7 +137,7 @@ struct qrtr_node {
 	struct mutex qrtr_tx_lock; /* for qrtr_tx_flow */
 
 	bool hello_sent;
-	bool hello_rcvd;
+	unsigned int hello_src;
 
 	struct sk_buff_head rx_queue;
 	struct list_head item;
@@ -390,8 +390,10 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			rc = node->ep->xmit(node->ep, skb);
 		else
 			kfree_skb(skb);
-		if (!rc && type == QRTR_TYPE_HELLO)
-			node->hello_sent = true;
+		if (!rc && type == QRTR_TYPE_HELLO) {
+			/* Publish transport readiness to the RX callback. */
+			smp_store_release(&node->hello_sent, true);
+		}
 		mutex_unlock(&node->ep_lock);
 	}
 	/* Need to ensure that a subsequent message carries the otherwise lost
@@ -462,6 +464,7 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	size_t size;
 	unsigned int ver;
 	size_t hdrlen;
+	int ret = -EINVAL;
 
 	if (len == 0 || len & 3)
 		return -EINVAL;
@@ -544,31 +547,35 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	}
 
 	if (cb->type == QRTR_TYPE_HELLO) {
-		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
-		smp_store_release(&node->hello_rcvd, true);
+		WRITE_ONCE(node->hello_src, cb->src_node);
+		/* The name server cannot reply until our own HELLO has been sent. */
+		if (!smp_load_acquire(&node->hello_sent)) {
+			schedule_delayed_work(&node->say_hello, 0);
+			consume_skb(skb);
+			return 0;
+		}
 	}
 
 	if (cb->type == QRTR_TYPE_RESUME_TX) {
 		qrtr_tx_resume(node, skb);
 	} else {
 		ipc = qrtr_port_lookup(cb->dst_port);
-		if (!ipc)
-			goto err;
-
-		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
-			qrtr_port_put(ipc);
+		if (!ipc) {
+			ret = -ENODEV;
 			goto err;
 		}
 
+		ret = sock_queue_rcv_skb(&ipc->sk, skb);
 		qrtr_port_put(ipc);
+		if (ret)
+			goto err;
 	}
 
 	return 0;
 
 err:
 	kfree_skb(skb);
-	return -EINVAL;
-
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qrtr_endpoint_post);
 
@@ -634,8 +641,8 @@ static void qrtr_hello_work(struct work_struct *work)
 			goto out;
 	}
 
-	/* Pairs with smp_store_release() in qrtr_endpoint_post() */
-	if (!smp_load_acquire(&node->hello_rcvd))
+	to.sq_node = READ_ONCE(node->hello_src);
+	if (to.sq_node == QRTR_EP_NID_AUTO)
 		goto out;
 
 	skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
@@ -643,10 +650,9 @@ static void qrtr_hello_work(struct work_struct *work)
 		goto retry;
 
 	pkt->cmd = cpu_to_le32(QRTR_TYPE_HELLO);
-	to.sq_node = READ_ONCE(node->nid);
 
 	mutex_lock(&node->ep_lock);
-	if (node->ep)
+	if (node->ep && node->hello_sent)
 		rc = qrtr_local_enqueue(NULL, skb, QRTR_TYPE_HELLO, &to, &from);
 	else
 		kfree_skb(skb);
@@ -666,7 +672,7 @@ void qrtr_endpoint_hello(struct qrtr_endpoint *ep)
 	struct qrtr_node *node = ep->node;
 
 	mutex_lock(&node->ep_lock);
-	node->hello_sent = false;
+	WRITE_ONCE(node->hello_sent, false);
 	mutex_unlock(&node->ep_lock);
 
 	schedule_delayed_work(&node->say_hello, 0);
@@ -699,6 +705,7 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid)
 	node->ep = ep;
 
 	node->hello_sent = false;
+	node->hello_src = QRTR_EP_NID_AUTO;
 	INIT_DELAYED_WORK(&node->say_hello, qrtr_hello_work);
 
 	xa_init(&node->qrtr_tx_flow);

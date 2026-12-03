@@ -27,11 +27,12 @@ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
 		return -EAGAIN;
 
 	rc = qrtr_endpoint_post(&qdev->ep, data, len);
-	if (rc == -EINVAL) {
+	if (rc == -EINVAL)
 		dev_err(qdev->dev, "invalid ipcrouter packet\n");
-		/* return 0 to let smd drop the packet */
+
+	/* The transport can discard malformed packets and undeliverable datagrams. */
+	if (rc == -EINVAL || rc == -ENODEV)
 		rc = 0;
-	}
 
 	return rc;
 }
