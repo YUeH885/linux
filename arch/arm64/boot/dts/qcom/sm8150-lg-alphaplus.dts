@@ -73,6 +73,7 @@
 		compatible = "simple-battery";
 		device-chemistry = "lithium-ion-polymer";
 		charge-full-design-microamp-hours = <3400000>;
+		energy-full-design-microwatt-hours = <13200000>;
 		voltage-max-design-microvolt = <4430000>;
 		constant-charge-current-max-microamp = <3000000>;
 		constant-charge-voltage-max-microvolt = <4430000>;
