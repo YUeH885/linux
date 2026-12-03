@@ -67,6 +67,8 @@ enum fastrpc_proc_attr {
 
 /* Fastrpc attribute for memory protection of buffers */
 #define FASTRPC_ATTR_SECUREMAP	(1)
+/* Send an existing CDSP DMA handle without a session IOMMU mapping. */
+#define FASTRPC_ATTR_NOMAP	(1U << 4)
 
 /**
  * FASTRPC_POLL_MODE - Enable/disable poll mode for FastRPC invocations
