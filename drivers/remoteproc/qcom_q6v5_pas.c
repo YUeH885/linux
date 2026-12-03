@@ -26,9 +26,12 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc.h>
+#include <linux/sizes.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+
+#include <dt-bindings/interconnect/qcom,icc.h>
 
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
@@ -66,6 +69,7 @@ struct qcom_pas_data {
 	bool early_boot;
 	bool needs_tzmem;
 	u32 interconnect_peak_bw;
+	u32 interconnect_keepalive_bw;
 };
 
 struct qcom_pas {
@@ -918,6 +922,20 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (desc->interconnect_peak_bw)
 		pas->q6v5.interconnect_peak_bw = desc->interconnect_peak_bw;
 
+	if (desc->interconnect_keepalive_bw) {
+		struct icc_path *path = devm_of_icc_get(&pdev->dev, NULL);
+
+		if (IS_ERR(path)) {
+			ret = PTR_ERR(path);
+			goto deinit_q6v5;
+		}
+
+		icc_set_tag(path, QCOM_ICC_TAG_ACTIVE_ONLY);
+		ret = icc_set_bw(path, 0, desc->interconnect_keepalive_bw);
+		if (ret)
+			goto deinit_q6v5;
+	}
+
 	qcom_add_glink_subdev(rproc, &pas->glink_subdev, desc->ssr_name);
 	qcom_add_smd_subdev(rproc, &pas->smd_subdev);
 	qcom_add_pdm_subdev(rproc, &pas->pdm_subdev);
@@ -953,6 +971,7 @@ deinit_remove_pdm_smd_glink:
 	qcom_remove_pdm_subdev(rproc, &pas->pdm_subdev);
 	qcom_remove_smd_subdev(rproc, &pas->smd_subdev);
 	qcom_remove_glink_subdev(rproc, &pas->glink_subdev);
+deinit_q6v5:
 	qcom_q6v5_deinit(&pas->q6v5);
 detach_proxy_pds:
 	qcom_pas_pds_detach(pas, pas->proxy_pds, pas->proxy_pd_count);
@@ -1203,6 +1222,8 @@ static const struct qcom_pas_data sm8150_cdsp_resource = {
 	.ssctl_id = 0x17,
 	/* Match the SM8150 PIL's minimum startup vote for CO0 and CO1. */
 	.interconnect_peak_bw = kBps_to_icc(1),
+	/* The downstream CDSP keepalive devfreq device has a 1 MiB/s floor. */
+	.interconnect_keepalive_bw = Bps_to_icc(SZ_1M),
 };
 
 static const struct qcom_pas_data sm8250_cdsp_resource = {
