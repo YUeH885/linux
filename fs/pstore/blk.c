@@ -18,6 +18,7 @@
 #include <linux/file.h>
 #include <linux/init_syscalls.h>
 #include <linux/mount.h>
+#include <linux/sizes.h>
 
 static long kmsg_size = CONFIG_PSTORE_BLK_KMSG_SIZE;
 module_param(kmsg_size, long, 0400);
@@ -64,12 +65,17 @@ static char blkdev[80] = CONFIG_PSTORE_BLK_BLKDEV;
 module_param_string(blkdev, blkdev, 80, 0400);
 MODULE_PARM_DESC(blkdev, "block device for pstore storage");
 
+static unsigned int start_kb = CONFIG_PSTORE_BLK_START_KB;
+module_param(start_kb, uint, 0400);
+MODULE_PARM_DESC(start_kb, "offset into the best-effort block device in KiB");
+
 /*
  * All globals must only be accessed under the pstore_blk_lock
  * during the register/unregister functions.
  */
 static DEFINE_MUTEX(pstore_blk_lock);
 static struct file *psblk_file;
+static loff_t psblk_offset;
 static struct pstore_device_info *pstore_device_info;
 
 #define check_size(name, alignsize) ({				\
@@ -187,6 +193,7 @@ EXPORT_SYMBOL_GPL(unregister_pstore_device);
 
 static ssize_t psblk_generic_blk_read(char *buf, size_t bytes, loff_t pos)
 {
+	pos += psblk_offset;
 	return kernel_read(psblk_file, buf, bytes, &pos);
 }
 
@@ -196,6 +203,7 @@ static ssize_t psblk_generic_blk_write(const char *buf, size_t bytes,
 	/* Console/Ftrace backend may handle buffer until flush dirty zones */
 	if (in_interrupt() || irqs_disabled())
 		return -EBUSY;
+	pos += psblk_offset;
 	return kernel_write(psblk_file, buf, bytes, &pos);
 }
 
@@ -205,6 +213,9 @@ static ssize_t psblk_generic_blk_write(const char *buf, size_t bytes,
 static int __register_pstore_blk(struct pstore_device_info *dev,
 				 const char *devpath)
 {
+	struct block_device *bdev;
+	unsigned int alignment;
+	u64 size;
 	int ret = -ENODEV;
 
 	lockdep_assert_held(&pstore_blk_lock);
@@ -221,8 +232,16 @@ static int __register_pstore_blk(struct pstore_device_info *dev,
 		goto err_fput;
 	}
 
-	dev->zone.total_size =
-		bdev_nr_bytes(I_BDEV(psblk_file->f_mapping->host));
+	bdev = file_bdev(psblk_file);
+	size = bdev_nr_bytes(bdev);
+	alignment = max_t(unsigned int, SZ_4K, bdev_logical_block_size(bdev));
+	psblk_offset = (loff_t)start_kb * SZ_1K;
+	if (!IS_ALIGNED(psblk_offset, alignment) || psblk_offset >= size) {
+		pr_err("invalid storage offset %u KiB for '%s'\n", start_kb, devpath);
+		ret = -EINVAL;
+		goto err_fput;
+	}
+	dev->zone.total_size = size - psblk_offset;
 
 	ret = __register_pstore_device(dev);
 	if (ret)

@@ -142,6 +142,17 @@ config PSTORE_BLK_KMSG_SIZE
 	  NOTE that, both Kconfig and module parameters can configure
 	  pstore/blk, but module parameters have priority over Kconfig.
 
+config PSTORE_BLK_START_KB
+	int "Start of the best-effort block device storage area in KiB"
+	depends on PSTORE_BLK
+	range 0 2147483647
+	default 0
+	help
+	  Skip this many KiB at the start of the block device, for example
+	  to reserve space for boot firmware. The offset must be a multiple
+	  of the device's logical block size and 4 KiB.
+	  The start_kb module parameter overrides this value.
+
 config PSTORE_BLK_MAX_REASON
 	int "Maximum kmsg dump reason to store"
 	depends on PSTORE_BLK

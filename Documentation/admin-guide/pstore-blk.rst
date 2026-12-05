@@ -72,6 +72,13 @@ It accepts the following variants for MTD device:
 1. <device name> MTD device name. "pstore" is recommended.
 #. <device number> MTD device number.
 
+start_kb
+~~~~~~~~
+
+The offset in KiB at which best-effort block storage starts. It defaults to
+zero. Use it to leave a prefix of the block device available to firmware.
+The offset must be aligned to 4 KiB and to the device's logical block size.
+
 kmsg_size
 ~~~~~~~~~
 
