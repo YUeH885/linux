@@ -22,6 +22,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
@@ -3289,18 +3290,12 @@ static int pm8150b_update_input(struct pm8150b_charger *chip)
 	return ret;
 }
 
-static void pm8150b_policy_work(struct work_struct *work)
+static void pm8150b_run_policy(struct pm8150b_charger *chip)
 {
-	struct pm8150b_charger *chip =
-		container_of(work, struct pm8150b_charger, policy_work.work);
 	unsigned long delay_ms = PM8150B_POLICY_NORMAL_MS;
 	int present = 0, ret;
 
-	mutex_lock(&chip->usb_lock);
-	if (chip->shutting_down || chip->suspended) {
-		mutex_unlock(&chip->usb_lock);
-		return;
-	}
+	lockdep_assert_held(&chip->usb_lock);
 
 	ret = pm8150b_update_input(chip);
 	/* Feeding is conditional on a complete, successful policy update. */
@@ -3363,6 +3358,16 @@ static void pm8150b_policy_work(struct work_struct *work)
 				 msecs_to_jiffies(delay_ms));
 	if (!READ_ONCE(chip->termination_pending))
 		__pm_relax(chip->termination_ws);
+}
+
+static void pm8150b_policy_work(struct work_struct *work)
+{
+	struct pm8150b_charger *chip =
+		container_of(work, struct pm8150b_charger, policy_work.work);
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && !chip->suspended)
+		pm8150b_run_policy(chip);
 	mutex_unlock(&chip->usb_lock);
 }
 
@@ -4247,6 +4252,21 @@ static int pm8150b_enable_safety(struct pm8150b_charger *chip)
 			    PM8150B_WDOG_PET_BIT);
 }
 
+static void pm8150b_schedule_policy_locked(struct pm8150b_charger *chip,
+					   unsigned long delay_ms)
+{
+	lockdep_assert_held(&chip->usb_lock);
+
+	if (chip->shutting_down)
+		return;
+	if (chip->suspended) {
+		pm_system_wakeup();
+		return;
+	}
+	mod_delayed_work(system_dfl_wq, &chip->policy_work,
+			 msecs_to_jiffies(delay_ms));
+}
+
 static irqreturn_t pm8150b_changed_irq(int irq, void *data)
 {
 	struct pm8150b_charger *chip = data;
@@ -4274,9 +4294,8 @@ static irqreturn_t pm8150b_soc_delta_irq(int irq, void *data)
 			dev_err_ratelimited(chip->dev, "Failed to retry fast ESR calibration: %d\n",
 					    ret);
 	}
-	if (!chip->shutting_down && !chip->suspended &&
-	    (chip->input_present || chip->wireless_present || chip->fg_delta_soc > 0))
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	if (chip->input_present || chip->wireless_present || chip->fg_delta_soc > 0)
+		pm8150b_schedule_policy_locked(chip, 0);
 	mutex_unlock(&chip->usb_lock);
 	if (!READ_ONCE(chip->shutting_down))
 		power_supply_changed(chip->battery);
@@ -4288,8 +4307,7 @@ static irqreturn_t pm8150b_usb_update_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down && !chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	pm8150b_schedule_policy_locked(chip, 0);
 	mutex_unlock(&chip->usb_lock);
 
 	return pm8150b_changed_irq(irq, data);
@@ -4302,6 +4320,23 @@ static irqreturn_t pm8150b_batt_temp_irq(int irq, void *data)
 	WRITE_ONCE(chip->fg_skip_boot_temp, false);
 
 	return pm8150b_usb_update_irq(irq, data);
+}
+
+static irqreturn_t pm8150b_temp_change_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down) {
+		/* Complete the policy update before prepare can quiesce it. */
+		if (!chip->suspended)
+			pm8150b_run_policy(chip);
+		else
+			pm_system_wakeup();
+	}
+	mutex_unlock(&chip->usb_lock);
+
+	return IRQ_HANDLED;
 }
 
 static irqreturn_t pm8150b_wireless_detect_irq(int irq, void *data)
@@ -4317,8 +4352,7 @@ static irqreturn_t pm8150b_wireless_detect_irq(int irq, void *data)
 			dev_err_ratelimited(chip->dev, "Failed to clear DC input override: %d\n",
 					    ret);
 	}
-	if (!chip->shutting_down && !chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	pm8150b_schedule_policy_locked(chip, 0);
 	mutex_unlock(&chip->usb_lock);
 
 	return IRQ_HANDLED;
@@ -4353,8 +4387,7 @@ static irqreturn_t pm8150b_dcin_uv_irq(int irq, void *data)
 	chip->dc_icl_ua = max_t(int, ((int)raw - 1) * PM8150B_DC_ICL_STEP_UA,
 				 PM8150B_DC_ICL_MIN_UA);
 	chip->dc_icl_next_step = jiffies + msecs_to_jiffies(PM8150B_DC_ICL_RETRY_MS);
-	if (!chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	pm8150b_schedule_policy_locked(chip, 0);
 out:
 	mutex_unlock(&chip->usb_lock);
 	return IRQ_HANDLED;
@@ -4367,8 +4400,7 @@ static irqreturn_t pm8150b_dcin_vashdn_irq(int irq, void *data)
 	mutex_lock(&chip->usb_lock);
 	if (!chip->shutting_down) {
 		chip->dc_recover_after = jiffies + msecs_to_jiffies(PM8150B_DC_VASHDN_DELAY_MS);
-		if (!chip->suspended)
-			mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+		pm8150b_schedule_policy_locked(chip, 0);
 	}
 	mutex_unlock(&chip->usb_lock);
 
@@ -4380,8 +4412,7 @@ static irqreturn_t pm8150b_charge_state_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down && !chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	pm8150b_schedule_policy_locked(chip, 0);
 	mutex_unlock(&chip->usb_lock);
 	if (!READ_ONCE(chip->shutting_down))
 		power_supply_changed(chip->battery);
@@ -4394,9 +4425,7 @@ static irqreturn_t pm8150b_icl_change_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down && !chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work,
-				 msecs_to_jiffies(PM8150B_ICL_CHANGE_DELAY_MS));
+	pm8150b_schedule_policy_locked(chip, PM8150B_ICL_CHANGE_DELAY_MS);
 	mutex_unlock(&chip->usb_lock);
 
 	return IRQ_HANDLED;
@@ -4461,8 +4490,7 @@ static irqreturn_t pm8150b_usbin_uv_irq(int irq, void *data)
 	if (ret)
 		dev_warn(chip->dev, "Failed to handle USBIN UV storm: %d\n", ret);
 
-	if (!chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	pm8150b_schedule_policy_locked(chip, 0);
 out:
 	mutex_unlock(&chip->usb_lock);
 	return IRQ_HANDLED;
@@ -4483,8 +4511,13 @@ static irqreturn_t pm8150b_wdog_bark_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down && !chip->suspended)
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	if (!chip->shutting_down) {
+		/* Only feed the watchdog after a complete, successful policy update. */
+		if (!chip->suspended)
+			pm8150b_run_policy(chip);
+		else
+			pm_system_wakeup();
+	}
 	mutex_unlock(&chip->usb_lock);
 
 	return IRQ_HANDLED;
@@ -5004,7 +5037,7 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = pm8150b_request_irq(pdev, "temp-change",
-				  pm8150b_usb_update_irq, true);
+				  pm8150b_temp_change_irq, true);
 	if (ret)
 		return ret;
 	ret = pm8150b_request_irq(pdev, "usbin-icl-change",
