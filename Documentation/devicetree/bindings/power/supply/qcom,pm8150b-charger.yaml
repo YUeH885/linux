@@ -28,26 +28,33 @@ properties:
     maxItems: 1
 
   interrupts:
-    minItems: 11
-    maxItems: 14
+    minItems: 14
+    maxItems: 21
 
   interrupt-names:
-    minItems: 11
+    minItems: 14
     items:
       - const: chg-state-change
       - const: bat-temp
       - const: usbin-plugin
       - const: usbin-src-change
       - const: wdog-bark
+      - const: wdog-snarl
       - const: msoc-delta
       - const: batt-temp-delta
       - const: usbin-uv
       - const: temp-change
       - const: usbin-icl-change
       - const: mem-attn
+      - const: dma-xcp
+      - const: ima-xcp
       - const: dcin-plugin
       - const: dcin-uv
       - const: dcin-vashdn
+      - const: soc-ready
+      - const: esr-delta
+      - const: bsoc-delta
+      - const: vbatt-low
 
   io-channels:
     minItems: 2
@@ -56,6 +63,7 @@ properties:
       - description: MID_CHG voltage on the USB input path
       - description: XO thermistor for the AlphaPlus board-temperature model
       - description: Skin thermistor for the AlphaPlus board-temperature model
+      - description: Battery identification pull-up voltage
 
   io-channel-names:
     minItems: 2
@@ -64,6 +72,7 @@ properties:
       - const: mid_chg
       - const: xo_therm
       - const: skin_therm
+      - const: bat_id
 
   backlight:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -105,6 +114,13 @@ properties:
     description:
       State of charge, in percent, at which SOC-based recharge restarts
       charging.
+
+  qcom,fg-batt-therm-freq:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 255
+    default: 8
+    description: Fuel gauge battery thermistor measurement interval in seconds.
 
   qcom,wd-bark-time-secs:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -165,9 +181,9 @@ allOf:
     then:
       properties:
         interrupts:
-          minItems: 14
+          minItems: 17
         interrupt-names:
-          minItems: 14
+          minItems: 17
   - if:
       properties:
         compatible:
@@ -175,12 +191,17 @@ allOf:
             const: lg,alphaplus-charger
     then:
       properties:
+        interrupts:
+          minItems: 21
+        interrupt-names:
+          minItems: 21
         io-channels:
-          minItems: 4
+          minItems: 5
         io-channel-names:
-          minItems: 4
+          minItems: 5
       required:
         - backlight
+        - qcom,wireless-receiver
     else:
       properties:
         io-channels:
@@ -214,16 +235,19 @@ examples:
                      <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
                      <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
                      <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+                     <0x2 0x16 0x0 IRQ_TYPE_EDGE_RISING>,
                      <0x2 0x40 0x3 IRQ_TYPE_EDGE_RISING>,
                      <0x2 0x42 0x2 IRQ_TYPE_EDGE_BOTH>,
                      <0x2 0x13 0x2 IRQ_TYPE_EDGE_BOTH>,
                      <0x2 0x16 0x6 IRQ_TYPE_EDGE_BOTH>,
                      <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
-                     <0x2 0x43 0x4 IRQ_TYPE_EDGE_FALLING>;
+                     <0x2 0x43 0x4 IRQ_TYPE_EDGE_FALLING>,
+                     <0x2 0x43 0x2 IRQ_TYPE_EDGE_BOTH>,
+                     <0x2 0x43 0x1 IRQ_TYPE_EDGE_BOTH>;
         interrupt-names = "chg-state-change", "bat-temp", "usbin-plugin",
-                          "usbin-src-change", "wdog-bark", "msoc-delta",
+                          "usbin-src-change", "wdog-bark", "wdog-snarl", "msoc-delta",
                           "batt-temp-delta", "usbin-uv", "temp-change",
-                          "usbin-icl-change", "mem-attn";
+                          "usbin-icl-change", "mem-attn", "dma-xcp", "ima-xcp";
         io-channels = <&pm8150b_adc 7>, <&pm8150b_adc 30>;
         io-channel-names = "usbin_i", "mid_chg";
         monitored-battery = <&battery>;
