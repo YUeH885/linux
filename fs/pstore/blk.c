@@ -19,6 +19,9 @@
 #include <linux/init_syscalls.h>
 #include <linux/mount.h>
 #include <linux/sizes.h>
+#ifdef CONFIG_SCSI_UFS_PANIC_WRITE
+#include <ufs/ufshcd.h>
+#endif
 
 static long kmsg_size = CONFIG_PSTORE_BLK_KMSG_SIZE;
 module_param(kmsg_size, long, 0400);
@@ -207,6 +210,39 @@ static ssize_t psblk_generic_blk_write(const char *buf, size_t bytes,
 	return kernel_write(psblk_file, buf, bytes, &pos);
 }
 
+#ifdef CONFIG_SCSI_UFS_PANIC_WRITE
+static ssize_t psblk_ufs_panic_write(const char *buf, size_t bytes, loff_t pos)
+{
+	return ufshcd_pstore_write(file_bdev(psblk_file), buf, bytes,
+				   pos + psblk_offset);
+}
+
+static void psblk_panic_write_get(struct pstore_device_info *dev)
+{
+	int ret;
+
+	ret = ufshcd_pstore_get(file_bdev(psblk_file));
+	if (!ret)
+		dev->zone.panic_write = psblk_ufs_panic_write;
+	else if (ret != -EOPNOTSUPP)
+		pr_warn("could not enable UFS panic writes: %pe\n", ERR_PTR(ret));
+}
+
+static void psblk_panic_write_put(struct pstore_device_info *dev)
+{
+	if (dev->zone.panic_write)
+		ufshcd_pstore_put(file_bdev(psblk_file));
+}
+#else
+static void psblk_panic_write_get(struct pstore_device_info *dev)
+{
+}
+
+static void psblk_panic_write_put(struct pstore_device_info *dev)
+{
+}
+#endif
+
 /*
  * This takes its configuration only from the module parameters now.
  */
@@ -243,9 +279,12 @@ static int __register_pstore_blk(struct pstore_device_info *dev,
 	}
 	dev->zone.total_size = size - psblk_offset;
 
+	psblk_panic_write_get(dev);
 	ret = __register_pstore_device(dev);
-	if (ret)
+	if (ret) {
+		psblk_panic_write_put(dev);
 		goto err_fput;
+	}
 
 	return 0;
 
@@ -328,8 +367,10 @@ static int __init __best_effort_init(void)
 	if (ret)
 		kfree(best_effort_dev);
 	else
-		pr_info("attached %s (%lu) (no dedicated panic_write!)\n",
-			blkdev, best_effort_dev->zone.total_size);
+		pr_info("attached %s (%lu) (%s)\n", blkdev,
+			best_effort_dev->zone.total_size,
+			best_effort_dev->zone.panic_write ?
+				"dedicated panic_write" : "no dedicated panic_write");
 
 	return ret;
 }
@@ -346,6 +387,7 @@ static void __exit __best_effort_exit(void)
 		struct pstore_device_info *dev = pstore_device_info;
 
 		__unregister_pstore_device(dev);
+		psblk_panic_write_put(dev);
 		kfree(dev);
 		fput(psblk_file);
 		psblk_file = NULL;

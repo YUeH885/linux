@@ -955,6 +955,9 @@ enum ufshcd_mcq_opr {
  * @mmio_base: UFSHCI base register address
  * @ucdl_base_addr: UFS Command Descriptor base address
  * @utrdl_base_addr: UTP Transfer Request Descriptor base address
+ * @pstore_buf: Coherent data buffer for the reserved pstore transfer slot
+ * @pstore_dma_addr: DMA address of the pstore buffer
+ * @pstore_in_use: Whether the reserved pstore slot is attached to a backend
  * @utmrdl_base_addr: UTP Task Management Descriptor base address
  * @devman_ucd_base_addr: UFS Command Descriptor base address for the reserved
  *	device management tag (has a larger response area)
@@ -1103,6 +1106,11 @@ struct ufs_hba {
 	/* Virtual memory reference */
 	struct utp_transfer_cmd_desc *ucdl_base_addr;
 	struct utp_transfer_req_desc *utrdl_base_addr;
+#ifdef CONFIG_SCSI_UFS_PANIC_WRITE
+	void *pstore_buf;
+	dma_addr_t pstore_dma_addr;
+	atomic_t pstore_in_use;
+#endif
 	struct utp_task_req_desc *utmrdl_base_addr;
 	struct utp_devman_cmd_desc *devman_ucd_base_addr;
 
@@ -1691,5 +1699,14 @@ int ufshcd_update_ee_control(struct ufs_hba *hba, u16 *mask,
 void ufshcd_force_error_recovery(struct ufs_hba *hba);
 void ufshcd_pm_qos_update(struct ufs_hba *hba, bool on);
 u32 ufshcd_us_to_ahit(unsigned int timer);
+
+#ifdef CONFIG_SCSI_UFS_PANIC_WRITE
+struct block_device;
+
+int ufshcd_pstore_get(struct block_device *bdev);
+void ufshcd_pstore_put(struct block_device *bdev);
+ssize_t ufshcd_pstore_write(struct block_device *bdev, const char *buf,
+			   size_t bytes, loff_t pos);
+#endif
 
 #endif /* End of Header */

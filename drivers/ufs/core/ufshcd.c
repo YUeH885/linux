@@ -14,6 +14,7 @@
 #include <linux/nls.h>
 #include <linux/of.h>
 #include <linux/bitfield.h>
+#include <linux/blk-integrity.h>
 #include <linux/blk-pm.h>
 #include <linux/blkdev.h>
 #include <linux/clk.h>
@@ -8936,11 +8937,10 @@ static int ufs_get_device_desc(struct ufs_hba *hba)
 	 * architecture is supported. bQueueDepth is zero if the shared queueing
 	 * architecture is not supported.
 	 */
+	shost->cmd_per_lun = shost->can_queue;
 	if (dev_info->bqueuedepth)
-		shost->cmd_per_lun = min(hba->nutrs, dev_info->bqueuedepth) -
-				     UFSHCD_NUM_RESERVED;
-	else
-		shost->cmd_per_lun = shost->can_queue;
+		shost->cmd_per_lun = min_t(int, shost->cmd_per_lun,
+					  dev_info->bqueuedepth - UFSHCD_NUM_RESERVED);
 
 	dev_info->rtt_cap = desc_buf[DEVICE_DESC_PARAM_RTT_CAP];
 
@@ -9684,6 +9684,204 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.skip_settle_delay	= 1,
 	.sdev_groups		= ufshcd_driver_groups,
 };
+
+#ifdef CONFIG_SCSI_UFS_PANIC_WRITE
+#define UFS_PSTORE_BUF_SIZE	SZ_64K
+#define UFS_PSTORE_TIMEOUT_US	250000
+
+static void ufshcd_pstore_reserve_slot(struct ufs_hba *hba)
+{
+	if (hba->mcq_enabled || hba->host->can_queue < 2 ||
+	    (hba->vops && hba->vops->setup_xfer_req))
+		return;
+
+	hba->pstore_buf = dmam_alloc_coherent(hba->dev, UFS_PSTORE_BUF_SIZE,
+					     &hba->pstore_dma_addr, GFP_KERNEL);
+	if (hba->pstore_buf)
+		hba->host->can_queue--;
+}
+
+int ufshcd_pstore_get(struct block_device *bdev)
+{
+	struct device *parent = disk_to_dev(bdev->bd_disk)->parent;
+	struct scsi_device *sdev;
+	struct ufs_hba *hba;
+	unsigned int block_size, sectors_per_block;
+	sector_t start, sectors;
+	int ret;
+
+	if (!parent || !scsi_is_sdev_device(parent))
+		return -EOPNOTSUPP;
+
+	sdev = to_scsi_device(parent);
+	if (sdev->host->hostt != &ufshcd_driver_template)
+		return -EOPNOTSUPP;
+
+	hba = shost_priv(sdev->host);
+	block_size = bdev_logical_block_size(bdev);
+	sectors_per_block = block_size >> SECTOR_SHIFT;
+	start = get_start_sect(bdev);
+	sectors = bdev_nr_sectors(bdev);
+	if (!hba->pstore_buf || !bdev_is_partition(bdev) ||
+	    (bdev_write_cache(bdev) && !bdev_fua(bdev)) ||
+	    bdev_get_integrity(bdev) ||
+	    !sectors || !IS_ALIGNED(start | sectors, sectors_per_block) ||
+	    (start + sectors - 1) / sectors_per_block > U32_MAX ||
+	    block_size > UFS_PSTORE_BUF_SIZE)
+		return -EOPNOTSUPP;
+
+	if (atomic_cmpxchg(&hba->pstore_in_use, 0, 1) != 0)
+		return -EBUSY;
+
+	ret = scsi_device_get(sdev);
+	if (ret) {
+		atomic_set(&hba->pstore_in_use, 0);
+		return ret;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ufshcd_pstore_get);
+
+void ufshcd_pstore_put(struct block_device *bdev)
+{
+	struct device *parent = disk_to_dev(bdev->bd_disk)->parent;
+	struct scsi_device *sdev = to_scsi_device(parent);
+	struct ufs_hba *hba = shost_priv(sdev->host);
+
+	scsi_device_put(sdev);
+	atomic_set(&hba->pstore_in_use, 0);
+}
+EXPORT_SYMBOL_GPL(ufshcd_pstore_put);
+
+static int ufshcd_pstore_write_chunk(struct ufs_hba *hba, u8 lun, u32 lba,
+				    u16 blocks, bool fua,
+				    const char *buf, size_t bytes)
+{
+	unsigned int tag = hba->nutrs - 1;
+	u32 mask = BIT(tag);
+	struct utp_transfer_req_desc *utrd = &hba->utrdl_base_addr[tag];
+	struct utp_transfer_cmd_desc *ucd = (void *)hba->ucdl_base_addr +
+		(tag - UFSHCD_NUM_RESERVED) * ufshcd_get_ucd_size(hba);
+	struct utp_upiu_req *req = (void *)ucd->command_upiu;
+	struct utp_upiu_rsp *rsp = (void *)ucd->response_upiu;
+	struct ufshcd_sg_entry *prd = (void *)ucd->prd_table;
+	unsigned int doorbell;
+	int ret;
+
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & mask)
+		return -EBUSY;
+
+	memcpy(hba->pstore_buf, buf, bytes);
+	memset(req, 0, sizeof(*req));
+	memset(rsp, 0, sizeof(*rsp));
+	utrd->header = (struct request_desc_header) {
+		.command_type = UTP_CMD_TYPE_UFS_STORAGE,
+		.data_direction = UTP_HOST_TO_DEVICE,
+		.ocs = OCS_INVALID_COMMAND_STATUS,
+	};
+	utrd->prd_table_length = cpu_to_le16(
+		hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN ?
+		ufshcd_sg_entry_size(hba) : 1);
+	req->header.transaction_code = UPIU_TRANSACTION_COMMAND;
+	req->header.flags = UPIU_CMD_FLAGS_WRITE;
+	req->header.lun = lun;
+	req->header.task_tag = tag;
+	req->sc.exp_data_transfer_len = cpu_to_be32(bytes);
+	req->sc.cdb[0] = WRITE_10;
+	req->sc.cdb[1] = fua ? 0x08 : 0x00; /* Force Unit Access when write cache is enabled */
+	put_unaligned_be32(lba, &req->sc.cdb[2]);
+	put_unaligned_be16(blocks, &req->sc.cdb[7]);
+	prd->addr = cpu_to_le64(hba->pstore_dma_addr);
+	prd->reserved = 0;
+	prd->size = cpu_to_le32(bytes - 1);
+
+	/* The reserved slot has no blk-mq request or interrupt completion. */
+	dma_wmb();
+	ufshcd_writel(hba, mask, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	ret = read_poll_timeout_atomic(ufshcd_readl, doorbell, !(doorbell & mask),
+				       10, UFS_PSTORE_TIMEOUT_US, false,
+				       hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	if (ret)
+		return ret;
+
+	dma_rmb();
+	if (utrd->header.ocs != OCS_SUCCESS ||
+	    rsp->header.transaction_code != UPIU_TRANSACTION_RESPONSE ||
+	    rsp->header.response || rsp->header.status ||
+	    rsp->sr.residual_transfer_count)
+		return -EIO;
+
+	return 0;
+}
+
+ssize_t ufshcd_pstore_write(struct block_device *bdev, const char *buf,
+			   size_t bytes, loff_t pos)
+{
+	struct gendisk *disk = bdev->bd_disk;
+	struct scsi_device *sdev = to_scsi_device(disk_to_dev(disk)->parent);
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	unsigned int block_size = bdev_logical_block_size(bdev);
+	bool fua = bdev_fua(bdev);
+	u64 size = bdev_nr_bytes(bdev);
+	u8 lun = ufshcd_scsi_to_upiu_lun(sdev->lun);
+	u32 status;
+	u64 lba;
+	size_t written = 0;
+
+	if (pos < 0 || pos > size || bytes > size - pos ||
+	    !IS_ALIGNED(pos | bytes, block_size))
+		return -EINVAL;
+
+	/* A suspended, scaling, or failed controller cannot be recovered in panic context. */
+	if (bdev_read_only(bdev))
+		return -EROFS;
+	if ((bdev_write_cache(bdev) && !fua) ||
+	    !disk_live(disk) || !scsi_device_online(sdev) ||
+	    !pm_runtime_active(hba->dev) ||
+	    !READ_ONCE(hba->is_powered) || READ_ONCE(hba->is_sys_suspended) ||
+	    READ_ONCE(hba->shutting_down) ||
+	    READ_ONCE(hba->pm_op_in_progress) ||
+	    READ_ONCE(hba->active_uic_cmd) ||
+	    rwsem_is_locked(&hba->clk_scaling_lock) ||
+	    READ_ONCE(hba->ufshcd_state) != UFSHCD_STATE_OPERATIONAL ||
+	    !ufshcd_is_ufs_dev_active(hba) || !ufshcd_is_link_active(hba) ||
+	    (ufshcd_is_clkgating_allowed(hba) &&
+	     READ_ONCE(hba->clk_gating.state) != CLKS_ON))
+		return -EIO;
+
+	status = ufshcd_readl(hba, REG_CONTROLLER_STATUS);
+	if ((status & (DEVICE_PRESENT | UTP_TRANSFER_REQ_LIST_READY)) !=
+	    (DEVICE_PRESENT | UTP_TRANSFER_REQ_LIST_READY))
+		return -EIO;
+
+	if (!(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) &
+	      UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT))
+		return -EIO;
+
+	lba = (((u64)get_start_sect(bdev) << SECTOR_SHIFT) + pos) / block_size;
+	while (written < bytes) {
+		size_t count = min_t(size_t, bytes - written, UFS_PSTORE_BUF_SIZE);
+		unsigned int blocks = count / block_size;
+		int ret;
+
+		ret = ufshcd_pstore_write_chunk(hba, lun, lba, blocks, fua,
+					       buf + written, count);
+		if (ret)
+			return ret;
+
+		lba += blocks;
+		written += count;
+	}
+
+	return written;
+}
+EXPORT_SYMBOL_GPL(ufshcd_pstore_write);
+#else
+static void ufshcd_pstore_reserve_slot(struct ufs_hba *hba)
+{
+}
+#endif /* CONFIG_SCSI_UFS_PANIC_WRITE */
 
 static int ufshcd_config_vreg_load(struct device *dev, struct ufs_vreg *vreg,
 				   int ua)
@@ -11125,6 +11323,8 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
 			__func__);
 		return -EINVAL;
 	}
+
+	ufshcd_pstore_reserve_slot(hba);
 
 	err = scsi_add_host(hba->host, hba->dev);
 	if (err) {

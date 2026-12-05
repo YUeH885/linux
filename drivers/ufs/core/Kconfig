@@ -42,6 +42,15 @@ config SCSI_UFS_FAULT_INJECTION
 	  Enable fault injection support in the UFS driver. This makes it easier
 	  to test the UFS error handler and abort handler.
 
+config SCSI_UFS_PANIC_WRITE
+	bool "Pstore panic writes to UFS block partitions"
+	depends on SCSI_UFSHCD=y && PSTORE_BLK
+	help
+	  Reserve a transfer slot for polling writes to a pstore partition
+	  on legacy doorbell controllers. While pstore uses this path, the
+	  UFS host stays runtime active to allow writes with IRQs disabled.
+	  The target partition must support Force Unit Access writes.
+
 config SCSI_UFS_HWMON
 	bool "UFS Temperature Notification"
 	depends on SCSI_UFSHCD=HWMON || HWMON=y
