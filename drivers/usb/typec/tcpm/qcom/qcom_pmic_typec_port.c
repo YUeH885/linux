@@ -56,6 +56,7 @@
 #define TYPEC_VBUS_DETECT				BIT(5)
 #define TYPEC_VBUS_ERROR_STATUS				BIT(4)
 #define TYPEC_DEBOUNCE_DONE				BIT(3)
+#define TYPEC_VCONN_OVERCURRENT			BIT(2)
 #define CC_ORIENTATION					BIT(1)
 #define CC_ATTACHED					BIT(0)
 
@@ -84,6 +85,7 @@
 #define VCONN_EN_ORIENTATION				BIT(2)
 #define VCONN_EN_VALUE					BIT(1)
 #define VCONN_EN_SRC					BIT(0)
+#define VCONN_OC_MAX_RETRIES				3
 
 #define TYPEC_CCOUT_CONTROL_REG				0x48
 #define TYPEC_CCOUT_BUFFER_EN				BIT(2)
@@ -175,6 +177,9 @@ struct pmic_typec_port {
 
 	struct regulator		*vdd_vbus;
 	struct gpio_desc		*vconn_boost;
+	struct mutex			vconn_lock;	/* Serialize VCONN recovery */
+	unsigned int			vconn_retries;
+	bool				vconn_enabled;
 	bool				vbus_enabled;
 	struct mutex			vbus_lock;		/* VBUS state serialization */
 
@@ -221,7 +226,6 @@ static const char *rp_sel_to_name(int rp_sel)
 }
 
 #define misc_to_cc(msic) !!(misc & CC_ORIENTATION) ? "cc1" : "cc2"
-#define misc_to_vconn(msic) !!(misc & CC_ORIENTATION) ? "cc2" : "cc1"
 
 static void qcom_pmic_typec_port_cc_debounce(struct work_struct *work)
 {
@@ -241,6 +245,8 @@ static void qcom_pmic_typec_port_cc_debounce(struct work_struct *work)
 		tcpm_cc_change(tcpm_port);
 }
 
+static void qcom_pmic_typec_port_recover_vconn(struct pmic_typec_port *port);
+
 static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 {
 	struct pmic_typec_port_irq_data *irq_data = dev_id;
@@ -253,12 +259,6 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 	int ret;
 
 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
-
-	ret = regmap_read(pmic_typec_port->regmap,
-			  pmic_typec_port->base + TYPEC_MISC_STATUS_REG,
-			  &misc_stat);
-	if (ret)
-		goto done;
 
 	switch (irq_data->virq) {
 	case PMIC_TYPEC_VBUS_IRQ:
@@ -284,6 +284,10 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+
+	if (irq_data->virq == PMIC_TYPEC_VCONN_OC_IRQ &&
+	    tcpm_port && pmic_typec_port->vconn_boost)
+		qcom_pmic_typec_port_recover_vconn(pmic_typec_port);
 
 	if (vbus_change && tcpm_port)
 		tcpm_vbus_change(tcpm_port);
@@ -600,33 +604,33 @@ static int qcom_pmic_typec_port_set_polarity(struct tcpc_dev *tcpc,
 	return 0;
 }
 
-static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
+static int qcom_pmic_typec_port_toggle_vconn(struct pmic_typec_port *pmic_typec_port,
+					     bool on)
 {
-	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
-	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
-	struct device *dev = pmic_typec_port->dev;
-	unsigned int orientation, misc, mask, value;
+	unsigned int mask = VCONN_EN_VALUE, value = 0;
+	unsigned int misc;
 	unsigned long flags;
 	int ret;
+
+	lockdep_assert_held(&pmic_typec_port->vconn_lock);
 
 	if (on && pmic_typec_port->vconn_boost)
 		gpiod_set_value_cansleep(pmic_typec_port->vconn_boost, 1);
 
 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
 
-	ret = regmap_read(pmic_typec_port->regmap,
-			  pmic_typec_port->base + TYPEC_MISC_STATUS_REG, &misc);
-	if (ret)
-		goto done;
-
-	/* Set VCONN on the inversion of the active CC channel */
-	orientation = (misc & CC_ORIENTATION) ? 0 : VCONN_EN_ORIENTATION;
 	if (on) {
-		mask = VCONN_EN_ORIENTATION | VCONN_EN_VALUE;
-		value = orientation | VCONN_EN_VALUE | VCONN_EN_SRC;
-	} else {
-		mask = VCONN_EN_VALUE;
-		value = 0;
+		ret = regmap_read(pmic_typec_port->regmap,
+				  pmic_typec_port->base + TYPEC_MISC_STATUS_REG,
+				  &misc);
+		if (ret)
+			goto done;
+
+		/* Supply VCONN on the inactive CC pin. */
+		mask |= VCONN_EN_ORIENTATION;
+		value = VCONN_EN_VALUE;
+		if (!(misc & CC_ORIENTATION))
+			value |= VCONN_EN_ORIENTATION;
 	}
 
 	ret = regmap_update_bits(pmic_typec_port->regmap,
@@ -634,16 +638,74 @@ static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
 				 mask, value);
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
-	if (!on && pmic_typec_port->vconn_boost)
-		gpiod_set_value_cansleep(pmic_typec_port->vconn_boost, 0);
-	else if (ret && on && pmic_typec_port->vconn_boost)
+	if (pmic_typec_port->vconn_boost && (!on || ret))
 		gpiod_set_value_cansleep(pmic_typec_port->vconn_boost, 0);
 
-	dev_dbg(dev, "set_vconn: orientation %d control 0x%08x state %s cc %s vconn %s\n",
-		orientation, value, str_on_off(on), misc_to_vconn(misc),
-		misc_to_cc(misc));
+	if (!ret) {
+		pmic_typec_port->vconn_enabled = on;
+		dev_dbg(pmic_typec_port->dev, "set_vconn: state %s, control %#x\n",
+			str_on_off(on), value);
+	}
 
 	return ret;
+}
+
+static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
+{
+	struct pmic_typec_port *port = tcpc_to_tcpm(tcpc)->pmic_typec_port;
+	int ret;
+
+	mutex_lock(&port->vconn_lock);
+	ret = qcom_pmic_typec_port_toggle_vconn(port, on);
+	if (!on && !ret)
+		port->vconn_retries = 0;
+	mutex_unlock(&port->vconn_lock);
+
+	return ret;
+}
+
+static void qcom_pmic_typec_port_recover_vconn(struct pmic_typec_port *port)
+{
+	unsigned int misc;
+	int ret;
+
+	mutex_lock(&port->vconn_lock);
+	if (!port->vconn_enabled)
+		goto unlock;
+
+	ret = regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc);
+	if (ret)
+		goto failed;
+	if (!(misc & TYPEC_VCONN_OVERCURRENT))
+		goto unlock;
+
+	ret = qcom_pmic_typec_port_toggle_vconn(port, false);
+	if (ret)
+		goto failed;
+	if (port->vconn_retries >= VCONN_OC_MAX_RETRIES) {
+		dev_warn(port->dev, "VCONN disabled after %u overcurrent retries\n",
+			 port->vconn_retries);
+		goto unlock;
+	}
+	port->vconn_retries++;
+
+	/* Allow the VCONN boost and switch to settle before polling OC clear. */
+	usleep_range(1000, 2000);
+	ret = regmap_read_poll_timeout(port->regmap, port->base + TYPEC_MISC_STATUS_REG,
+				       misc, !(misc & TYPEC_VCONN_OVERCURRENT), 1000, 19000);
+	if (ret)
+		goto failed;
+	if (!(misc & CC_ATTACHED))
+		goto unlock;
+
+	ret = qcom_pmic_typec_port_toggle_vconn(port, true);
+	if (!ret)
+		goto unlock;
+
+failed:
+	dev_warn_ratelimited(port->dev, "VCONN overcurrent recovery failed: %d\n", ret);
+unlock:
+	mutex_unlock(&port->vconn_lock);
 }
 
 static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
@@ -798,8 +860,10 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 	pmic_typec_port->tcpm_port = NULL;
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
-	if (pmic_typec_port->vconn_boost)
-		gpiod_set_value_cansleep(pmic_typec_port->vconn_boost, 0);
+	mutex_lock(&pmic_typec_port->vconn_lock);
+	qcom_pmic_typec_port_toggle_vconn(pmic_typec_port, false);
+	pmic_typec_port->vconn_retries = 0;
+	mutex_unlock(&pmic_typec_port->vconn_lock);
 }
 
 int qcom_pmic_typec_port_probe(struct platform_device *pdev,
@@ -827,6 +891,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 		return -ENOMEM;
 
 	mutex_init(&pmic_typec_port->vbus_lock);
+	mutex_init(&pmic_typec_port->vconn_lock);
 
 	connector = device_get_named_child_node(dev, "connector");
 	if (!connector)
