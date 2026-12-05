@@ -1912,6 +1912,12 @@
 	};
 };
 
+&pon {
+	qcom,kpdpwr-resin-s1-ms = <6720>;
+	qcom,s3-debounce = <32>;
+	qcom,s3-src = "kpdpwr-and-resin";
+};
+
 &pon_pwrkey {
 	status = "okay";
 };
@@ -1954,6 +1960,13 @@
 
 &spmi_bus {
 	pmic@2 {
+		pon@800 {
+			compatible = "qcom,pm8150b-pon";
+			qcom,s3-debounce = <128>;
+			qcom,s3-src = "kpdpwr-and-resin";
+			status = "okay";
+		};
+
 		charger@1000 {
 			compatible = "lg,alphaplus-charger", "qcom,pm8150b-charger";
 			reg = <0x1000>;
@@ -1962,25 +1975,36 @@
 				     <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x16 0x0 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x40 0x3 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x42 0x2 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x2 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x16 0x6 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
 				     <0x2 0x43 0x4 IRQ_TYPE_EDGE_FALLING>,
+				     <0x2 0x43 0x2 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x43 0x1 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x14 0x4 IRQ_TYPE_EDGE_BOTH>,
 				     <0x2 0x14 0x2 IRQ_TYPE_EDGE_BOTH>,
-				     <0x2 0x14 0x1 IRQ_TYPE_EDGE_BOTH>;
+				     <0x2 0x14 0x1 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x40 0x1 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x41 0x3 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x40 0x2 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x41 0x0 IRQ_TYPE_EDGE_BOTH>;
 			interrupt-names = "chg-state-change", "bat-temp",
 					  "usbin-plugin", "usbin-src-change", "wdog-bark",
-					  "msoc-delta", "batt-temp-delta", "usbin-uv",
+					  "wdog-snarl", "msoc-delta", "batt-temp-delta", "usbin-uv",
 					  "temp-change", "usbin-icl-change", "mem-attn",
-					  "dcin-plugin", "dcin-uv", "dcin-vashdn";
+					  "dma-xcp", "ima-xcp", "dcin-plugin", "dcin-uv",
+					  "dcin-vashdn", "soc-ready", "esr-delta",
+					  "bsoc-delta", "vbatt-low";
 			io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
 				      <&pm8150b_adc ADC5_MID_CHG_DIV6>,
 				      <&pm8150_adc ADC5_XO_THERM_100K_PU>,
-				      <&pm8150_adc ADC5_AMUX_THM1_100K_PU>;
-			io-channel-names = "usbin_i", "mid_chg", "xo_therm", "skin_therm";
+				      <&pm8150_adc ADC5_AMUX_THM1_100K_PU>,
+				      <&pm8150b_adc ADC5_BAT_ID_100K_PU>;
+			io-channel-names = "usbin_i", "mid_chg", "xo_therm", "skin_therm",
+					   "bat_id";
 			backlight = <&display_panel>;
 			monitored-battery = <&battery>;
 			nvmem-cells = <&fg_health>;
@@ -1989,6 +2013,7 @@
 			qcom,wireless-receiver = <&qi_receiver>;
 			qcom,parallel-percent = <70>;
 			qcom,auto-recharge-soc = <98>;
+			qcom,fg-batt-therm-freq = <8>;
 			qcom,usb-c-port = <&pm8150b_typec>;
 			qcom,hw-die-temp-mitigation;
 			wakeup-source;
@@ -2023,6 +2048,7 @@
 };
 
 &pm8150_adc_tm {
+	wakeup-source;
 	status = "okay";
 
 	xo-therm@0 {
@@ -2060,6 +2086,12 @@
 		label = "mid_chg";
 	};
 
+	channel@4b {
+		reg = <ADC5_BAT_ID_100K_PU>;
+		qcom,pre-scaling = <1 1>;
+		label = "bat_id";
+	};
+
 	channel@4d {
 		reg = <ADC5_AMUX_THM1_100K_PU>;
 		qcom,ratiometric;
@@ -2070,6 +2102,7 @@
 };
 
 &pm8150b_adc_tm {
+	wakeup-source;
 	status = "okay";
 
 	wp-therm@0 {
@@ -2091,6 +2124,7 @@
 };
 
 &pm8150l_adc_tm {
+	wakeup-source;
 	status = "okay";
 
 	pa-therm1@0 {
