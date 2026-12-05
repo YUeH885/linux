@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/alarmtimer.h>
 #include <linux/backlight.h>
 #include <linux/bitops.h>
 #include <linux/completion.h>
@@ -41,6 +42,116 @@ struct pm8150b_board_thermal_profile {
 	int display_offset_mc;
 	const struct pm8150b_board_thermal_trip *trips;
 	unsigned int num_trips;
+};
+
+#define PM8150B_FG_PROFILE_LEN	416
+#define PM8150B_FG_RSLOW_LEN	4
+
+struct pm8150b_fg_profile {
+	int id_kohms;
+	u8 rslow_normal[PM8150B_FG_RSLOW_LEN];
+	u8 rslow_low[PM8150B_FG_RSLOW_LEN];
+	u8 data[PM8150B_FG_PROFILE_LEN];
+};
+
+/* AlphaPlus KR battery data for the Tocad and LGC BL-T41 packs. */
+static const struct pm8150b_fg_profile pm8150b_alphaplus_profiles[] = {
+	{
+		.id_kohms = 91,
+		.rslow_normal = { 0x16, 0x05, 0xad, 0x13 },
+		.rslow_low = { 0x9a, 0x14, 0xbc, 0x03 },
+		.data = {
+			0x09, 0x00, 0x85, 0xea, 0xfc, 0xe4, 0xba, 0xea, 0xfe, 0xe4, 0x00, 0x00,
+			0xd7, 0xbc, 0xab, 0x8b, 0xf5, 0x87, 0xef, 0x9a, 0xfc, 0x9c, 0x1c, 0x80,
+			0x16, 0x00, 0x16, 0x05, 0xad, 0x13, 0x2e, 0x05, 0xc7, 0xfb, 0xce, 0x07,
+			0x32, 0x00, 0x76, 0xea, 0xf4, 0xed, 0x86, 0xda, 0x51, 0x12, 0x21, 0xe5,
+			0xfc, 0x07, 0xf2, 0x1b, 0x5d, 0x0b, 0xb4, 0xda, 0x60, 0x00, 0x4d, 0x00,
+			0x50, 0x00, 0x44, 0x00, 0x2b, 0x00, 0x2b, 0x00, 0x35, 0x00, 0x43, 0x00,
+			0x40, 0x00, 0x45, 0x00, 0x38, 0x00, 0x60, 0x00, 0x38, 0x00, 0x40, 0x00,
+			0x5b, 0x00, 0x50, 0x00, 0x46, 0x00, 0x9b, 0x00, 0x6a, 0x64, 0x56, 0x00,
+			0x51, 0x08, 0x51, 0x10, 0x60, 0x00, 0x51, 0x00, 0x5b, 0x00, 0x91, 0x10,
+			0x6c, 0x10, 0x5e, 0x00, 0xb9, 0x28, 0x80, 0x48, 0x69, 0x60, 0x5d, 0x0d,
+			0x5f, 0x00, 0xd8, 0x08, 0xb8, 0x20, 0xef, 0x15, 0x01, 0x02, 0xd2, 0x04,
+			0x69, 0x1c, 0x47, 0x03, 0xc0, 0x05, 0x77, 0x2a, 0x44, 0x17, 0x64, 0x4a,
+			0x46, 0x5d, 0x25, 0x02, 0x6f, 0x0f, 0xfa, 0x21, 0x71, 0x05, 0x4c, 0x0a,
+			0x52, 0x04, 0xfc, 0x1c, 0x93, 0xf9, 0x31, 0x05, 0x7a, 0x03, 0x8a, 0x17,
+			0x29, 0x22, 0xd2, 0x45, 0x00, 0x5b, 0x8f, 0x10, 0xa3, 0x20, 0x5a, 0xec,
+			0x93, 0xd3, 0x34, 0xcd, 0xe3, 0x1c, 0x49, 0xb3, 0x2f, 0x05, 0x75, 0xbb,
+			0xac, 0x17, 0xe6, 0x8b, 0x50, 0x84, 0x61, 0xa2, 0x88, 0xa0, 0x09, 0x80,
+			0x3e, 0xfa, 0xf8, 0x0d, 0x51, 0x03, 0x81, 0x05, 0x00, 0x00, 0x19, 0xdd,
+			0x9b, 0xe3, 0xf4, 0xef, 0x0f, 0xe2, 0x56, 0xb5, 0x32, 0x18, 0x12, 0xe8,
+			0x3b, 0xbd, 0x05, 0x02, 0x2a, 0x06, 0x2b, 0x01, 0xce, 0x07, 0x32, 0x00,
+			0x76, 0x01, 0xfa, 0x02, 0x03, 0x05, 0xe7, 0x02, 0x2b, 0x02, 0xff, 0x04,
+			0x54, 0x02, 0x3c, 0x03, 0xda, 0x04, 0x52, 0x00, 0x35, 0x00, 0x40, 0x00,
+			0x43, 0x64, 0x48, 0x00, 0x49, 0x00, 0x44, 0x08, 0x47, 0x00, 0x46, 0x00,
+			0x47, 0x00, 0x40, 0x10, 0x3d, 0x10, 0x40, 0x00, 0x56, 0x28, 0x57, 0x48,
+			0x63, 0x60, 0x74, 0x0b, 0x4d, 0x00, 0x57, 0x00, 0x65, 0x08, 0x6e, 0x00,
+			0x56, 0x00, 0x41, 0x00, 0x4a, 0x10, 0x58, 0x10, 0x4f, 0x00, 0x66, 0x20,
+			0x7e, 0x48, 0x4a, 0x58, 0x5d, 0x0d, 0x69, 0x00, 0x69, 0x00, 0x48, 0x08,
+			0xd8, 0x00, 0x9d, 0x20, 0xa9, 0x04, 0x37, 0x0b, 0x97, 0x0d, 0xb5, 0x1c,
+			0xad, 0x23, 0x6a, 0x45, 0xbe, 0x5a, 0x40, 0x18, 0x71, 0x02, 0xbf, 0x04,
+			0x01, 0x03, 0x6b, 0x10, 0x3f, 0x0a, 0x57, 0x20, 0xb6, 0x04, 0x62, 0x03,
+			0x51, 0x05, 0xc9, 0x1c, 0x2f, 0x03, 0xc4, 0x05, 0x82, 0x02, 0x8a, 0x18,
+			0xf9, 0x03, 0xc0, 0x05, 0x8a, 0x03, 0x69, 0x00, 0x8e, 0x20, 0x6d, 0x04,
+			0xa2, 0x03, 0x0e, 0x05, 0xe9, 0x1c, 0x41, 0x02, 0x6a, 0x05, 0xf3, 0x02,
+			0xac, 0x18, 0x52, 0x03, 0xce, 0x04, 0x20, 0x02, 0x78, 0x00, 0x85, 0x01,
+			0xc0, 0x00, 0xfa, 0x00, 0xca, 0x0d, 0x00, 0x00,
+		},
+	},
+	{
+		.id_kohms = 12,
+		.rslow_normal = { 0xb0, 0x05, 0xdb, 0x12 },
+		.rslow_low = { 0x56, 0xf5, 0xc8, 0x13 },
+		.data = {
+			0x09, 0x00, 0x4f, 0x00, 0x6a, 0xdc, 0x2a, 0xe3, 0x8d, 0xdc, 0x00, 0x00,
+			0x5c, 0xbc, 0x43, 0x8a, 0x04, 0x80, 0x06, 0x92, 0x25, 0x94, 0x40, 0x80,
+			0x17, 0x00, 0xb0, 0x05, 0xdb, 0x12, 0xe1, 0xe3, 0x4a, 0x06, 0xce, 0x07,
+			0x32, 0x00, 0x36, 0xea, 0x2c, 0xe4, 0x4c, 0xe2, 0xe1, 0x0a, 0x02, 0xed,
+			0x19, 0xc4, 0x96, 0x22, 0x2d, 0x0b, 0x04, 0xdb, 0x60, 0x00, 0x48, 0x00,
+			0x49, 0x00, 0x3d, 0x00, 0x2b, 0x00, 0x32, 0x00, 0x3a, 0x00, 0x46, 0x00,
+			0x44, 0x00, 0x46, 0x00, 0x3d, 0x00, 0x60, 0x00, 0x3e, 0x00, 0x45, 0x00,
+			0x58, 0x00, 0x50, 0x00, 0x4e, 0x00, 0xa8, 0x00, 0x70, 0x64, 0x5b, 0x00,
+			0x52, 0x00, 0x4f, 0x08, 0x60, 0x00, 0x51, 0x00, 0x4a, 0x00, 0x81, 0x10,
+			0x64, 0x10, 0x5d, 0x00, 0xa4, 0x28, 0x78, 0x48, 0x64, 0x58, 0x5b, 0x0e,
+			0x5d, 0x00, 0xd8, 0x00, 0xc5, 0x1f, 0x1d, 0x0d, 0xf5, 0x02, 0xea, 0xfd,
+			0x74, 0x1c, 0x26, 0x03, 0xd2, 0x0d, 0x71, 0x22, 0xbd, 0x17, 0x0d, 0x42,
+			0xd5, 0x5d, 0x2c, 0x03, 0x69, 0x10, 0xd0, 0x1f, 0x43, 0x05, 0xe0, 0x0a,
+			0xe9, 0x05, 0xe9, 0x1c, 0x9f, 0xfb, 0x3e, 0x04, 0x45, 0x0a, 0x07, 0x18,
+			0xc7, 0x23, 0x53, 0x44, 0x72, 0x52, 0x7a, 0x11, 0x0e, 0x1f, 0x1b, 0xee,
+			0x4f, 0xca, 0x61, 0xb6, 0xc7, 0x1c, 0xb7, 0xcb, 0x5e, 0x04, 0x36, 0xba,
+			0xc8, 0x17, 0x8b, 0x8b, 0xdb, 0x84, 0xd3, 0x9b, 0x74, 0xa8, 0x09, 0x80,
+			0x45, 0x02, 0x24, 0x0d, 0x23, 0x05, 0xcb, 0xe2, 0x00, 0xf8, 0x23, 0xe4,
+			0xfd, 0xeb, 0xf6, 0xe7, 0x20, 0xcc, 0xe7, 0xbd, 0x9e, 0x11, 0x14, 0x00,
+			0x6c, 0xd5, 0x08, 0x02, 0xd8, 0x06, 0x9b, 0x02, 0xce, 0x07, 0x32, 0x00,
+			0xd7, 0x02, 0x8d, 0x02, 0xab, 0x05, 0x67, 0x05, 0xad, 0x05, 0x99, 0x02,
+			0x6a, 0x03, 0xf1, 0x00, 0xaf, 0x05, 0x4b, 0x00, 0x3a, 0x00, 0x45, 0x00,
+			0x4a, 0x64, 0x4c, 0x00, 0x4c, 0x00, 0x4d, 0x00, 0x4e, 0xf0, 0x4c, 0x00,
+			0x4d, 0x00, 0x50, 0x10, 0x47, 0x10, 0x3f, 0x00, 0x59, 0x20, 0x5e, 0x48,
+			0x69, 0x58, 0x85, 0x0e, 0x5c, 0x00, 0x65, 0x00, 0x71, 0x08, 0x7e, 0x00,
+			0x85, 0x00, 0x4a, 0x00, 0x4b, 0x10, 0x67, 0x10, 0x62, 0x00, 0x7a, 0x28,
+			0x98, 0x48, 0x5f, 0x58, 0x72, 0x0d, 0x7d, 0x00, 0x7c, 0x00, 0x75, 0x08,
+			0xd8, 0xf8, 0x45, 0x1f, 0x82, 0x06, 0x59, 0x0b, 0x79, 0x0c, 0xe4, 0x1c,
+			0x2b, 0x23, 0xcc, 0x45, 0x6e, 0x5a, 0x8a, 0x18, 0xee, 0x03, 0xdb, 0x05,
+			0x41, 0x03, 0x62, 0x10, 0x3f, 0x0a, 0xbc, 0x1f, 0x73, 0x05, 0xca, 0x02,
+			0xea, 0x05, 0xca, 0x1c, 0x13, 0x03, 0xd1, 0x05, 0x85, 0x02, 0x7d, 0x18,
+			0x03, 0x02, 0xb8, 0x05, 0x97, 0x03, 0x64, 0x00, 0x58, 0x1f, 0xdb, 0x05,
+			0x86, 0x02, 0x49, 0x04, 0xdb, 0x1c, 0x62, 0x02, 0x09, 0x05, 0x83, 0x03,
+			0x9c, 0x18, 0x56, 0x03, 0xcb, 0x04, 0x21, 0x02, 0x69, 0x00, 0x3d, 0x01,
+			0xc0, 0x00, 0xfa, 0x00, 0x99, 0x0d, 0x00, 0x00,
+		},
+	},
+};
+
+static const struct {
+	int temp;
+	int offset;
+} pm8150b_alphaplus_temp_offsets[] = {
+	{ -300, -50 }, { -230, -50 }, { -200, -30 }, { -170, -10 },
+	{ -120, -10 }, { -60, -20 }, { -10, -20 }, { 40, -20 },
+	{ 80, -10 }, { 130, -10 }, { 170, 0 }, { 220, 0 },
+	{ 260, 10 }, { 310, 10 }, { 370, 0 }, { 420, 0 },
+	{ 480, -10 }, { 520, 0 }, { 570, 0 }, { 620, 0 },
+	{ 660, 10 }, { 700, 10 }, { 730, 50 }, { 750, 60 }, { 800, 120 },
 };
 
 struct pm8150b_board_data {
@@ -158,6 +269,9 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_AICL_ICL_STATUS		0x1108
 #define PM8150B_DCDC_FSW_SEL		0x1150
 #define PM8150B_DCDC_DC_ICL_CFG		0x118c
+#define PM8150B_DCDC_ENG_SDCDC_CFG5	0x11c4
+#define PM8150B_DCDC_BOOST_THRESH	GENMASK(7, 6)
+#define PM8150B_DCDC_BOOST_THRESH_3P6V	PM8150B_DCDC_BOOST_THRESH
 #define PM8150B_AICL_5V_THRESHOLD	0x1381
 #define PM8150B_AICL_CONT_THRESHOLD	0x1384
 #define PM8150B_POWER_PATH_STATUS	0x110b
@@ -188,18 +302,59 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_THERMREG_SRC_CFG	0x1670
 #define PM8150B_SMB_CFG			0x1690
 #define PM8150B_FG_MONOTONIC_SOC	0x4009
+#define PM8150B_FG_BATT_SOC_INT_RT_STS	0x4010
+#define PM8150B_FG_SOC_READY_BIT	BIT(1)
+#define PM8150B_FG_RESTART		0x4048
 #define PM8150B_FG_VBATT		0x41a0
 #define PM8150B_FG_IBATT		0x41a2
 #define PM8150B_FG_VBATT_COPY		0x41a6
 #define PM8150B_FG_IBATT_COPY		0x41a8
+#define PM8150B_FG_ESR_PULL_DOWN	0x4169
 #define PM8150B_FG_ESR_FAST_CRG_CFG	0x416a
 #define PM8150B_FG_CNV_CHAR_CFG	0x41b7
 #define PM8150B_FG_PEEK_MUX4		0x41ee
 #define PM8150B_FG_PEEK_RD		0x41ef
+#define PM8150B_FG_RRADC_INT_RT_STS	0x4210
+#define PM8150B_FG_BATTERY_MISSING	BIT(0)
+#define PM8150B_FG_BATT_THERM_CFG	0x4281
+#define PM8150B_FG_BATT_THERM_FREQ	0x4282
 #define PM8150B_FG_MEM_INT_RT_STS	0x4310
 #define PM8150B_FG_MEM_ARB_CFG		0x4340
 #define PM8150B_FG_MEM_INTF_CFG	0x4350
+#define PM8150B_FG_IMA_CTL		0x4351
+#define PM8150B_FG_IMA_CFG		0x4352
+#define PM8150B_FG_IMA_EXP_STS		0x4355
+#define PM8150B_FG_IMA_HW_STS		0x4356
+#define PM8150B_FG_IMA_ADDR_MSB		0x4362
+#define PM8150B_FG_IMA_WR_DATA1		0x4364
+#define PM8150B_FG_IMA_RD_DATA1		0x4368
+#define PM8150B_FG_DMA_STS		0x4370
 #define PM8150B_FG_DMA_CTL		0x4371
+/* Gen4 SRAM DMA windows use two-byte words with independent SPMI bases. */
+#define PM8150B_FG_THERM_CENTER		0x4427
+#define PM8150B_FG_THERM_COEFFS		0x4428
+#define PM8150B_FG_ESR_THRESHOLDS	0x4435
+#define PM8150B_FG_ESR_PULSE_THR	0x4439
+#define PM8150B_FG_ESR_DELTA_THR	0x443c
+#define PM8150B_FG_ESR_TIMERS		0x4442
+#define PM8150B_FG_CUTOFF_PARAMS	0x4446
+#define PM8150B_FG_CUTOFF_KI		0x444a
+#define PM8150B_FG_SYS_TERM_CURRENT	0x444c
+#define PM8150B_FG_VBATT_FULL		0x444e
+#define PM8150B_FG_KI_COEFF_CHG		0x4458
+#define PM8150B_FG_BSOC_DELTA_THR	0x445d
+#define PM8150B_FG_MSOC_DELTA_THR	0x4461
+#define PM8150B_FG_VBATT_LOW		0x4467
+#define PM8150B_FG_SYS_CFG		0x4498
+#define PM8150B_FG_PROFILE_FIRST	0x4522
+#define PM8150B_FG_PROFILE_SECOND	0x4620
+#define PM8150B_FG_RSLOW_COEFFS		0x453c
+#define PM8150B_FG_RSLOW_CFG		0x46ae
+#define PM8150B_FG_RSLOW_SCALE_DISCHG	0x472c
+#define PM8150B_FG_RSLOW_SCALE_CHG	0x4734
+#define PM8150B_FG_ESR_MEASURED		0x485e
+#define PM8150B_FG_ESR_DELTA_DISCHG	0x4870
+#define PM8150B_FG_FIRST_LOG_CURRENT	0x49a2
 #define PM8150B_FG_NOM_CAP		0x46ea
 #define PM8150B_FG_ACT_CAP_V1		0x4734
 #define PM8150B_FG_ACT_CAP_V2		0x4738
@@ -208,11 +363,35 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FG_BATT_TEMP		0x4858
 #define PM8150B_FG_BATT_SOC_V1		0x4976
 #define PM8150B_FG_BATT_SOC_V2		0x4982
+#define PM8150B_FG_FULL_SOC_V1		0x4982
+#define PM8150B_FG_FULL_SOC_V2		0x498e
+#define PM8150B_FG_MONOTONIC_SOC_V1	0x4992
+#define PM8150B_FG_MONOTONIC_SOC_V2	0x499e
 #define PM8150B_FG_CC_SOC_SW_V1		0x4988
 #define PM8150B_FG_CC_SOC_V1		0x498c
 #define PM8150B_FG_CC_SOC_SW_V2		0x4994
 #define PM8150B_FG_CC_SOC_V2		0x4998
 
+#define PM8150B_FG_PROFILE_PREFIX_LEN	24
+#define PM8150B_FG_PROFILE_FIRST_LEN	210
+#define PM8150B_FG_PROFILE_RESTARTED	BIT(3)
+#define PM8150B_FG_VI_SIDELOAD		BIT(0)
+#define PM8150B_FG_RESTART_GO		BIT(0)
+#define PM8150B_FG_ESR_DISCHG		GENMASK(7, 6)
+#define PM8150B_FG_ESR_SAMPLES		5
+#define PM8150B_FG_ESR_STOP_MAX_RETRIES	5
+#define PM8150B_FG_ESR_FAST_SECS	10
+#define PM8150B_FG_ESR_SLOW_SECS	96
+#define PM8150B_FG_CUTOFF_MV		3100
+#define PM8150B_FG_VBATT_RECOVER_MV	3200
+#define PM8150B_FG_VBATT_FULL_MV	4430
+#define PM8150B_FG_EMPTY_MV		2812
+#define PM8150B_FG_CUTOFF_MA		200
+#define PM8150B_FG_SYS_TERM_MA		(-125)
+#define PM8150B_FG_CUTOFF_KI_NORMAL	5900
+#define PM8150B_FG_KI_COEFF_CHG_VAL	200
+#define PM8150B_FG_CUTOFF_KI_COLD	9200
+#define PM8150B_FG_RESTART_SETTLE_MS	10000
 #define PM8150B_FG_PROFILE_LOADED	BIT(0)
 #define PM8150B_FG_CYCLE_BUCKETS		8
 #define PM8150B_FG_MAX_CYCLES		3000
@@ -308,6 +487,7 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FG_ALG_ACTIVE_PEEK_CFG	0xac
 #define PM8150B_FG_ALG_ACTIVE		BIT(3)
 #define PM8150B_FG_MEM_GRANT		BIT(3)
+#define PM8150B_FG_IMA_XCP		BIT(1)
 #define PM8150B_FG_MEM_ARB_REQUEST	BIT(0)
 #define PM8150B_FG_LOW_LATENCY		BIT(1)
 #define PM8150B_FG_CLEAR_LOG		BIT(2)
@@ -317,7 +497,16 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FG_SMB_MEASURE_EN	BIT(2)
 #define PM8150B_FG_MEM_ACCESS_REQUEST	BIT(7)
 #define PM8150B_FG_IACS_SELECT		BIT(5)
+#define PM8150B_FG_IMA_CTL_MASK		GENMASK(7, 6)
+#define PM8150B_FG_IACS_CLEAR		BIT(2)
+#define PM8150B_FG_IMA_STATIC_CLK_EN	BIT(4)
+#define PM8150B_FG_IMA_ERROR_MASK	(BIT(7) | GENMASK(5, 3) | GENMASK(1, 0))
+#define PM8150B_FG_IACS_CLEAR_TRIES	250
+#define PM8150B_FG_IACS_CLEAR_ADDR_MSB	0x04
+#define PM8150B_FG_THERM_FREQ_DEFAULT	8
+#define PM8150B_FG_DMA_ERROR_MASK	GENMASK(2, 1)
 #define PM8150B_FG_ADDR_KIND		BIT(1)
+#define PM8150B_FG_DMA_CLEAR_LOG		BIT(0)
 
 #define PM8150B_FCC_STEP_UA		50000
 #define PM8150B_FV_MIN_UV		3600000
@@ -351,6 +540,8 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_POLICY_FCC_STEP_UA	100000
 #define PM8150B_TAPER_STEP_MS		500
 #define PM8150B_TAPER_STEP_UA		200000
+#define PM8150B_TERM_ENTRY_SECS		300
+#define PM8150B_TERM_EXIT_SECS		60
 #define PM8150B_BATVOLT_LIMIT_UV		4250000
 #define PM8150B_BATVOLT_CLEAR_UV		4200000
 #define PM8150B_BATVOLT_IBAT_PERCENT	60
@@ -382,6 +573,7 @@ struct pm8150b_policy_snapshot {
 	int usb_type;
 	int source_current_max_ua;
 	int battery_temp_decic;
+	int battery_raw_temp_decic;
 	int battery_voltage_uv;
 	int battery_capacity;
 	u8 battery_soc_raw;
@@ -424,6 +616,7 @@ struct pm8150b_charger {
 	struct iio_channel *skin_therm;
 	struct backlight_device *backlight;
 	const struct pm8150b_board_thermal_profile *board_thermal;
+	bool alphaplus;
 	const char *battery_model;
 	unsigned int board_thermal_level;
 	struct power_supply *battery;
@@ -435,6 +628,36 @@ struct pm8150b_charger {
 	struct fwnode_handle *typec_fwnode;
 	struct notifier_block psy_nb;
 	struct delayed_work policy_work;
+	struct alarm termination_alarm;
+	struct wakeup_source *termination_ws;
+	ktime_t termination_deadline;
+	bool termination_blocked;
+	bool termination_pending;
+	struct alarm fg_esr_alarm;
+	struct work_struct fg_esr_work;
+	struct wakeup_source *fg_esr_ws;
+	struct completion fg_soc_ready;
+	int fg_soc_ready_irq;
+	int fg_esr_irq;
+	ktime_t fg_last_restart;
+	ktime_t fg_esr_deadline;
+	bool fg_esr_fast;
+	bool fg_esr_retried;
+	unsigned int fg_esr_samples;
+	unsigned int fg_esr_stop_retries;
+	const struct pm8150b_fg_profile *fg_profile;
+	bool fg_profile_reloaded;
+	int fg_bsoc_irq;
+	bool fg_bsoc_enabled;
+	bool fg_vbatt_low;
+	bool fg_charge_full;
+	int fg_last_msoc;
+	int fg_maint_soc;
+	int fg_delta_soc;
+	int fg_soc_override;
+	u8 fg_cutoff_ki;
+	bool fg_rslow_low;
+	bool fg_skip_boot_temp;
 	/* Serialize Gen4 register updates and SRAM DMA arbitration. */
 	struct mutex fg_lock;
 	struct completion fg_mem_attn;
@@ -490,7 +713,8 @@ struct pm8150b_charger {
 	bool hw_skin_temp_mitigation;
 	int charge_phase;
 	int fg_smb_measure_enabled;
-	bool fg_dma_alg_wait;
+	bool fg_gen4_v1;
+	bool fg_rslow_scale_wa;
 	enum pm8150b_temp_zone temp_zone;
 	bool taper_active;
 	bool taper_step_pending;
@@ -531,16 +755,20 @@ static int pm8150b_fg_release(struct pm8150b_charger *chip)
 	return ret ?: ret2;
 }
 
-static int pm8150b_fg_request(struct pm8150b_charger *chip)
+static int pm8150b_fg_begin_sram_access(struct pm8150b_charger *chip)
 {
 	unsigned int val;
 	int ret;
+
+	/* The caller must finish the transaction even after a partial request. */
+	mutex_lock(&chip->fg_lock);
+	pm_stay_awake(chip->dev);
 
 	/*
 	 * PM8150B v1.0 cannot grant SRAM access while the fuel gauge algorithm
 	 * runs; the ESR pulse holds it for up to ~320 ms.
 	 */
-	if (chip->fg_dma_alg_wait) {
+	if (chip->fg_gen4_v1) {
 		ret = regmap_read_poll_timeout(chip->regmap,
 					       PM8150B_FG_PEEK_RD, val,
 					       !(val & PM8150B_FG_ALG_ACTIVE),
@@ -561,29 +789,144 @@ static int pm8150b_fg_request(struct pm8150b_charger *chip)
 				 PM8150B_FG_IACS_SELECT,
 				 PM8150B_FG_MEM_ACCESS_REQUEST);
 	if (ret)
-		goto release;
+		return ret;
 
 	usleep_range(40, 50);
 	ret = regmap_read_poll_timeout(chip->regmap, PM8150B_FG_MEM_INT_RT_STS,
 				       val, val & PM8150B_FG_MEM_GRANT,
 				       10000, 500000);
-	if (!ret)
+	if (!ret && chip->fg_gen4_v1)
+		usleep_range(1000, 1100);
+
+	return ret;
+}
+
+static int pm8150b_fg_end_sram_access(struct pm8150b_charger *chip, int ret)
+{
+	int release_ret = pm8150b_fg_release(chip);
+
+	pm_relax(chip->dev);
+	mutex_unlock(&chip->fg_lock);
+
+	return ret ?: release_ret;
+}
+
+static int pm8150b_fg_clear_dma_errors(struct pm8150b_charger *chip)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(chip->regmap, PM8150B_FG_DMA_STS, &status);
+	if (ret)
+		return ret;
+
+	if (status & PM8150B_FG_DMA_ERROR_MASK) {
+		ret = regmap_write_bits(chip->regmap, PM8150B_FG_DMA_CTL,
+					PM8150B_FG_DMA_CLEAR_LOG,
+					PM8150B_FG_DMA_CLEAR_LOG);
+		if (ret)
+			return ret;
+	}
+
+	return regmap_clear_bits(chip->regmap, PM8150B_FG_DMA_CTL,
+				 PM8150B_FG_DMA_CLEAR_LOG);
+}
+
+static int pm8150b_fg_clear_ima_errors(struct pm8150b_charger *chip)
+{
+	unsigned int val;
+	u8 status[2];
+	int i, ret, clear_ret, release_ret;
+
+	ret = regmap_bulk_read(chip->regmap, PM8150B_FG_IMA_EXP_STS,
+			       status, sizeof(status));
+	if (ret)
+		return ret;
+
+	if (!(status[0] & PM8150B_FG_IMA_ERROR_MASK) &&
+	    (status[1] & 0xf) == status[1] >> 4)
 		return 0;
 
-release:
-	pm8150b_fg_release(chip);
-	return ret;
+	dev_warn_ratelimited(chip->dev, "Recovering FG IMA exception: exp=%#x hw=%#x\n",
+			     status[0], status[1]);
+
+	ret = regmap_set_bits(chip->regmap, PM8150B_FG_IMA_CFG,
+			      PM8150B_FG_IACS_CLEAR | PM8150B_FG_IMA_STATIC_CLK_EN);
+	if (ret)
+		goto cleanup;
+
+	ret = regmap_clear_bits(chip->regmap, PM8150B_FG_IMA_CTL,
+				PM8150B_FG_IMA_CTL_MASK);
+	if (ret)
+		goto cleanup;
+
+	ret = regmap_set_bits(chip->regmap, PM8150B_FG_MEM_INTF_CFG,
+			      PM8150B_FG_MEM_ACCESS_REQUEST | PM8150B_FG_IACS_SELECT);
+	if (ret)
+		goto cleanup;
+
+	usleep_range(35, 40);
+	/* Gen4 IACS recovery uses the second data byte and a dummy read. */
+	for (i = 0; i < PM8150B_FG_IACS_CLEAR_TRIES; i++) {
+		ret = regmap_write(chip->regmap, PM8150B_FG_IMA_ADDR_MSB,
+				   PM8150B_FG_IACS_CLEAR_ADDR_MSB);
+		if (ret)
+			goto cleanup;
+
+		ret = regmap_write(chip->regmap, PM8150B_FG_IMA_WR_DATA1, 0);
+		if (ret)
+			goto cleanup;
+
+		ret = regmap_read(chip->regmap, PM8150B_FG_IMA_RD_DATA1, &val);
+		if (ret)
+			goto cleanup;
+
+		usleep_range(35, 40);
+		ret = regmap_read(chip->regmap, PM8150B_FG_IMA_HW_STS, &val);
+		if (ret)
+			goto cleanup;
+		if (val)
+			continue;
+
+		ret = regmap_read(chip->regmap, PM8150B_FG_IMA_EXP_STS, &val);
+		if (ret || !val)
+			goto cleanup;
+	}
+	ret = -ETIMEDOUT;
+
+cleanup:
+	clear_ret = regmap_clear_bits(chip->regmap, PM8150B_FG_IMA_CFG,
+				      PM8150B_FG_IACS_CLEAR);
+	udelay(5);
+	release_ret = pm8150b_fg_release(chip);
+	usleep_range(35, 40);
+
+	return ret ?: clear_ret ?: release_ret;
 }
 
 static int pm8150b_fg_init(struct pm8150b_charger *chip)
 {
 	const struct qcom_spmi_pmic *pmic;
+	u32 therm_freq = PM8150B_FG_THERM_FREQ_DEFAULT;
 	int ret;
 
 	pmic = qcom_pmic_get(chip->dev);
 	if (IS_ERR(pmic))
 		return PTR_ERR(pmic);
-	chip->fg_dma_alg_wait = pmic->major == 1;
+	chip->fg_gen4_v1 = pmic->major == 1;
+	chip->fg_rslow_scale_wa = pmic->major == 2;
+
+	if (device_property_present(chip->dev, "qcom,fg-batt-therm-freq")) {
+		ret = device_property_read_u32(chip->dev, "qcom,fg-batt-therm-freq",
+					       &therm_freq);
+		if (ret || !therm_freq || therm_freq > U8_MAX)
+			return dev_err_probe(chip->dev, ret ?: -EINVAL,
+					     "Invalid qcom,fg-batt-therm-freq\n");
+	}
+
+	ret = pm8150b_fg_clear_dma_errors(chip);
+	if (ret)
+		return ret;
 
 	ret = regmap_update_bits(chip->regmap, PM8150B_FG_DMA_CTL,
 				 PM8150B_FG_ADDR_KIND, PM8150B_FG_ADDR_KIND);
@@ -601,47 +944,143 @@ static int pm8150b_fg_init(struct pm8150b_charger *chip)
 	if (ret)
 		return ret;
 
-	/* ALG_ACTIVE on PEEK_RD is needed by the v1.0 DMA wait above. */
-	return regmap_write(chip->regmap, PM8150B_FG_PEEK_MUX4,
-			    PM8150B_FG_ALG_ACTIVE_PEEK_CFG);
+	/* This supports the v1.0 DMA wait and prevents ADC lockup on v2.0+. */
+	ret = regmap_write(chip->regmap, PM8150B_FG_PEEK_MUX4,
+			   PM8150B_FG_ALG_ACTIVE_PEEK_CFG);
+	if (ret)
+		return ret;
+
+	return regmap_write(chip->regmap, PM8150B_FG_BATT_THERM_FREQ, therm_freq);
 }
 
 static int pm8150b_fg_access_sram(struct pm8150b_charger *chip, unsigned int reg,
-				 void *buf, size_t len, bool write)
+				 void *read_buf, const void *write_buf, size_t len)
 {
-	int ret, ret2;
+	int ret;
 
-	mutex_lock(&chip->fg_lock);
-	ret = pm8150b_fg_request(chip);
+	ret = pm8150b_fg_begin_sram_access(chip);
 	if (!ret) {
-		if (write)
-			ret = regmap_bulk_write(chip->regmap, reg, buf, len);
+		if (write_buf)
+			ret = regmap_bulk_write(chip->regmap, reg, write_buf, len);
 		else
-			ret = regmap_bulk_read(chip->regmap, reg, buf, len);
+			ret = regmap_bulk_read(chip->regmap, reg, read_buf, len);
 	}
-	ret2 = pm8150b_fg_release(chip);
-	mutex_unlock(&chip->fg_lock);
-
-	return ret ?: ret2;
+	return pm8150b_fg_end_sram_access(chip, ret);
 }
 
 static int pm8150b_fg_read_sram(struct pm8150b_charger *chip, unsigned int reg,
 			       void *buf, size_t len)
 {
-	return pm8150b_fg_access_sram(chip, reg, buf, len, false);
+	return pm8150b_fg_access_sram(chip, reg, buf, NULL, len);
 }
 
-static int pm8150b_fg_read_temp(struct pm8150b_charger *chip, int *temp)
+static int pm8150b_fg_write_sram(struct pm8150b_charger *chip, unsigned int reg,
+				const void *buf, size_t len)
 {
-	u8 buf[2];
+	return pm8150b_fg_access_sram(chip, reg, NULL, buf, len);
+}
+
+static int pm8150b_fg_update_sram(struct pm8150b_charger *chip, unsigned int reg,
+				 unsigned int mask, unsigned int value)
+{
 	int ret;
 
-	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_BATT_TEMP, buf, sizeof(buf));
+	ret = pm8150b_fg_begin_sram_access(chip);
+	if (!ret)
+		ret = regmap_update_bits(chip->regmap, reg, mask, value);
+
+	return pm8150b_fg_end_sram_access(chip, ret);
+}
+
+static int pm8150b_fg_select_profile(struct pm8150b_charger *chip)
+{
+	struct iio_channel *channel;
+	unsigned int i;
+	int id_uv, id, ret;
+
+	channel = devm_iio_channel_get(chip->dev, "bat_id");
+	if (IS_ERR(channel))
+		return PTR_ERR(channel);
+	ret = iio_read_channel_processed(channel, &id_uv);
 	if (ret)
 		return ret;
 
-	*temp = sign_extend32(get_unaligned_le16(buf), 9) * 100 / 40;
+	/* BAT_ID uses a 100 kOhm pull-up to the 1.825 V reference. */
+	if (id_uv <= 0 || id_uv >= 1825000) {
+		chip->fg_profile = &pm8150b_alphaplus_profiles[0];
+		dev_warn(chip->dev,
+			 "Battery ID voltage %d uV out of range; using default profile\n",
+			 id_uv);
+		return 0;
+	}
+
+	id = div_s64(100LL * id_uv, 1825000 - id_uv);
+	for (i = 0; i < ARRAY_SIZE(pm8150b_alphaplus_profiles); i++) {
+		const struct pm8150b_fg_profile *profile = &pm8150b_alphaplus_profiles[i];
+
+		if (abs(id - profile->id_kohms) <= profile->id_kohms * 15 / 100) {
+			chip->fg_profile = profile;
+			return 0;
+		}
+	}
+
+	/* LG uses the Tocad profile for an unmatched battery ID. */
+	chip->fg_profile = &pm8150b_alphaplus_profiles[0];
+	dev_info(chip->dev, "Using default fuel gauge profile for battery ID %d kOhm\n", id);
 	return 0;
+}
+
+static bool pm8150b_fg_profile_valid(u8 integrity)
+{
+	switch (integrity) {
+	case 0x03: /* Bootloader load */
+	case 0x07: /* Bootloader load and restart */
+	case 0x09: /* OS load and restart */
+	case 0x0d: /* Bootloader and OS restart */
+	case 0x13: /* First bootloader load */
+	case 0x17: /* First bootloader load and restart */
+	case 0x1d: /* First load, bootloader and OS restart */
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int pm8150b_fg_write_profile(struct pm8150b_charger *chip)
+{
+	const u8 *data = chip->fg_profile->data;
+	int ret;
+
+	/* Both DMA windows must be updated under a single grant. */
+	ret = pm8150b_fg_begin_sram_access(chip);
+	if (!ret)
+		ret = regmap_write(chip->regmap, PM8150B_FG_PROFILE_INTEGRITY, 0);
+	if (!ret)
+		ret = regmap_bulk_write(chip->regmap, PM8150B_FG_PROFILE_FIRST, data,
+					PM8150B_FG_PROFILE_FIRST_LEN);
+	if (!ret)
+		ret = regmap_bulk_write(chip->regmap, PM8150B_FG_PROFILE_SECOND,
+					data + PM8150B_FG_PROFILE_FIRST_LEN,
+					PM8150B_FG_PROFILE_LEN - PM8150B_FG_PROFILE_FIRST_LEN);
+	return pm8150b_fg_end_sram_access(chip, ret);
+}
+
+static int pm8150b_fg_restart(struct pm8150b_charger *chip)
+{
+	int ret, clear_ret;
+
+	reinit_completion(&chip->fg_soc_ready);
+	enable_irq(chip->fg_soc_ready_irq);
+	ret = regmap_set_bits(chip->regmap, PM8150B_FG_RESTART, PM8150B_FG_RESTART_GO);
+	if (!ret && !wait_for_completion_timeout(&chip->fg_soc_ready, HZ))
+		ret = -ETIMEDOUT;
+	disable_irq(chip->fg_soc_ready_irq);
+	clear_ret = regmap_clear_bits(chip->regmap, PM8150B_FG_RESTART,
+				      PM8150B_FG_RESTART_GO);
+	if (!ret && !clear_ret)
+		chip->fg_last_restart = ktime_get();
+
+	return ret ?: clear_ret;
 }
 
 static int pm8150b_fg_cycle_count(const __le16 *buckets, bool saved)
@@ -658,6 +1097,387 @@ static int pm8150b_fg_cycle_count(const __le16 *buckets, bool saved)
 		return -ENODATA;
 
 	return total / PM8150B_FG_CYCLE_BUCKETS;
+}
+
+static int pm8150b_fg_load_profile(struct pm8150b_charger *chip)
+{
+	u8 prefix[PM8150B_FG_PROFILE_PREFIX_LEN], integrity;
+	__le16 cycle_count[PM8150B_FG_CYCLE_BUCKETS], nominal;
+	const __le16 first_current = 0;
+	unsigned int capacity_reg;
+	int ret, clear_ret;
+
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_PROFILE_INTEGRITY,
+				  &integrity, sizeof(integrity));
+	if (ret)
+		return ret;
+	if (pm8150b_fg_profile_valid(integrity)) {
+		ret = pm8150b_fg_read_sram(chip, PM8150B_FG_PROFILE_FIRST,
+					  prefix, sizeof(prefix));
+		if (ret || !memcmp(prefix, chip->fg_profile->data, sizeof(prefix)))
+			return ret;
+	}
+
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_CYCLE_COUNT, cycle_count,
+				  sizeof(cycle_count));
+	if (ret)
+		return ret;
+	if (pm8150b_fg_cycle_count(cycle_count, true) < 0)
+		memset(cycle_count, 0, sizeof(cycle_count));
+
+	ret = regmap_clear_bits(chip->regmap, PM8150B_FG_RESTART,
+				PM8150B_FG_RESTART_GO);
+	if (ret)
+		return ret;
+
+	ret = pm8150b_fg_write_profile(chip);
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_update_sram(chip, PM8150B_FG_SYS_CFG, PM8150B_FG_VI_SIDELOAD,
+				     PM8150B_FG_VI_SIDELOAD);
+	if (ret)
+		return ret;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_FIRST_LOG_CURRENT, &first_current,
+				    sizeof(first_current));
+	if (!ret) {
+		integrity = PM8150B_FG_PROFILE_LOADED | PM8150B_FG_PROFILE_RESTARTED;
+		ret = pm8150b_fg_write_sram(chip, PM8150B_FG_PROFILE_INTEGRITY,
+					    &integrity, sizeof(integrity));
+	}
+	if (!ret)
+		ret = pm8150b_fg_restart(chip);
+
+	clear_ret = pm8150b_fg_update_sram(chip, PM8150B_FG_SYS_CFG,
+					   PM8150B_FG_VI_SIDELOAD, 0);
+	if (ret || clear_ret) {
+		integrity = 0;
+		pm8150b_fg_write_sram(chip, PM8150B_FG_PROFILE_INTEGRITY,
+				       &integrity, sizeof(integrity));
+	}
+	if (ret || clear_ret)
+		return ret ?: clear_ret;
+
+	if (chip->fg_gen4_v1)
+		msleep(1000);
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_NOM_CAP, &nominal, sizeof(nominal));
+	if (ret)
+		return ret;
+	capacity_reg = chip->fg_gen4_v1 ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
+	ret = pm8150b_fg_write_sram(chip, capacity_reg, &nominal, sizeof(nominal));
+	if (ret)
+		return ret;
+	chip->fg_profile_reloaded = true;
+
+	return pm8150b_fg_write_sram(chip, PM8150B_FG_CYCLE_COUNT, cycle_count,
+				      sizeof(cycle_count));
+}
+
+static int pm8150b_fg_read_temp(struct pm8150b_charger *chip, int *temp)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_BATT_TEMP, buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	*temp = sign_extend32(get_unaligned_le16(buf), 9) * 100 / 40;
+	return 0;
+}
+
+static int pm8150b_fg_init_cutoff(struct pm8150b_charger *chip)
+{
+	const __le16 cutoff[] = {
+		cpu_to_le16(PM8150B_FG_CUTOFF_MA * 100000 / 48828),
+		cpu_to_le16(PM8150B_FG_CUTOFF_MV * 1000000LL / 244141),
+	};
+	const __le16 sys_term = cpu_to_le16(PM8150B_FG_SYS_TERM_MA * 100000 / 48828);
+	const __le16 vbatt_full =
+		cpu_to_le16(DIV_ROUND_CLOSEST_ULL((u64)PM8150B_FG_VBATT_FULL_MV * 1000000,
+						  244141));
+	const u8 ki_chg_val = DIV_ROUND_CLOSEST(PM8150B_FG_KI_COEFF_CHG_VAL * 1000, 61035);
+	const u8 ki_chg[3] = { ki_chg_val, ki_chg_val, ki_chg_val };
+	const u8 empty = (PM8150B_FG_EMPTY_MV - 2000) * 1000 / 15625;
+	int ret;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_CUTOFF_PARAMS, cutoff, sizeof(cutoff));
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_SYS_TERM_CURRENT,
+				    &sys_term, sizeof(sys_term));
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_VBATT_FULL,
+				    &vbatt_full, sizeof(vbatt_full));
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_KI_COEFF_CHG,
+				    ki_chg, sizeof(ki_chg));
+	if (ret)
+		return ret;
+
+	return pm8150b_fg_write_sram(chip, PM8150B_FG_VBATT_LOW, &empty, sizeof(empty));
+}
+
+static int pm8150b_fg_init_profile(struct pm8150b_charger *chip)
+{
+	static const u8 therm_coeffs[] = { 0x0d, 0x23, 0xf0, 0x0c, 0x42, 0x00,
+					 0xbe, 0xcc, 0xca, 0x81 };
+	const __le16 rslow_scale = cpu_to_le16(0x4000);
+	const u8 therm_center = 0x5b;
+	const u8 soc_delta = 3 * 2048 / 1000;
+	u8 rslow[PM8150B_FG_RSLOW_LEN];
+	unsigned int status;
+	int ret, temp;
+
+	ret = regmap_read(chip->regmap, PM8150B_FG_RRADC_INT_RT_STS, &status);
+	if (ret || (status & PM8150B_FG_BATTERY_MISSING))
+		return ret;
+	ret = pm8150b_fg_init_cutoff(chip);
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_select_profile(chip);
+	if (ret || !chip->fg_profile)
+		return ret;
+	ret = pm8150b_fg_load_profile(chip);
+	if (ret)
+		return ret;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_THERM_COEFFS, therm_coeffs,
+				    sizeof(therm_coeffs));
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_THERM_CENTER, &therm_center, 1);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, PM8150B_FG_BATT_THERM_CFG,
+				 GENMASK(1, 0), 2);
+	if (ret)
+		return ret;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_BSOC_DELTA_THR, &soc_delta, 1);
+	if (ret)
+		return ret;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_MSOC_DELTA_THR, &soc_delta, 1);
+	if (ret)
+		return ret;
+
+	if (chip->fg_gen4_v1) {
+		ret = pm8150b_fg_update_sram(chip, PM8150B_FG_RSLOW_CFG, BIT(1), 0);
+		if (ret)
+			return ret;
+	}
+	if (chip->fg_rslow_scale_wa) {
+		ret = pm8150b_fg_write_sram(chip, PM8150B_FG_RSLOW_SCALE_DISCHG,
+					    &rslow_scale, sizeof(rslow_scale));
+		if (ret)
+			return ret;
+		ret = pm8150b_fg_write_sram(chip, PM8150B_FG_RSLOW_SCALE_CHG,
+					    &rslow_scale, sizeof(rslow_scale));
+		if (ret)
+			return ret;
+	}
+
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_RSLOW_COEFFS, rslow, sizeof(rslow));
+	if (ret)
+		return ret;
+	chip->fg_rslow_low = !memcmp(rslow, chip->fg_profile->rslow_low, sizeof(rslow));
+
+	ret = pm8150b_fg_read_temp(chip, &temp);
+	if (!ret)
+		chip->fg_skip_boot_temp = temp <= -300;
+	return ret;
+}
+
+static int pm8150b_fg_update_rslow(struct pm8150b_charger *chip, int temp)
+{
+	const u8 *coeffs;
+	bool low = temp < 0;
+	int ret;
+
+	if (!chip->fg_profile || low == chip->fg_rslow_low ||
+	    READ_ONCE(chip->fg_skip_boot_temp))
+		return 0;
+
+	coeffs = low ? chip->fg_profile->rslow_low : chip->fg_profile->rslow_normal;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_RSLOW_COEFFS, coeffs,
+				    PM8150B_FG_RSLOW_LEN);
+	if (!ret)
+		chip->fg_rslow_low = low;
+
+	return ret;
+}
+
+static int pm8150b_fg_update_cutoff_ki(struct pm8150b_charger *chip,
+				       const struct pm8150b_policy_snapshot *s)
+{
+	u8 ki = (s->battery_raw_temp_decic < 0 && !s->online ?
+		 PM8150B_FG_CUTOFF_KI_COLD : PM8150B_FG_CUTOFF_KI_NORMAL) * 1000 / 61035;
+	int ret;
+
+	if (s->battery_missing || !chip->fg_profile || chip->fg_cutoff_ki == ki ||
+	    READ_ONCE(chip->fg_skip_boot_temp))
+		return 0;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_CUTOFF_KI, &ki, sizeof(ki));
+	if (!ret)
+		chip->fg_cutoff_ki = ki;
+
+	return ret;
+}
+
+static int pm8150b_fg_configure_esr(struct pm8150b_charger *chip, bool fast)
+{
+	u8 interval = fast ? PM8150B_FG_ESR_FAST_SECS : PM8150B_FG_ESR_SLOW_SECS;
+	const u8 timers[] = { interval, 0, interval, 0 };
+	/* The SOC limits are encoded on a 0–255 scale, temperatures as signed °C. */
+	const u8 thresholds[] = { fast ? 0 : 26, fast ? 255 : 230,
+				  fast ? -127 : 10, fast ? 127 : 40 };
+	int ret;
+
+	if (fast) {
+		ret = enable_irq_wake(chip->fg_esr_irq);
+		if (ret)
+			return ret;
+	}
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_ESR_TIMERS, timers, sizeof(timers));
+	if (ret)
+		goto undo_wake;
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_ESR_THRESHOLDS,
+				    thresholds, sizeof(thresholds));
+	if (ret)
+		goto undo_wake;
+	ret = pm8150b_fg_update_sram(chip, PM8150B_FG_SYS_CFG, PM8150B_FG_ESR_DISCHG,
+				     fast ? PM8150B_FG_ESR_DISCHG : 0);
+	if (ret)
+		goto undo_wake;
+
+	if (!fast) {
+		ret = disable_irq_wake(chip->fg_esr_irq);
+		if (ret)
+			return ret;
+	}
+
+	chip->fg_esr_fast = fast;
+	if (fast) {
+		enable_irq(chip->fg_esr_irq);
+		chip->fg_esr_deadline = ktime_add_ms(ktime_get_boottime(),
+					3 * PM8150B_FG_ESR_SAMPLES * interval * 1000);
+		alarm_start_timer(&chip->fg_esr_alarm, chip->fg_esr_deadline, false);
+	} else {
+		disable_irq_nosync(chip->fg_esr_irq);
+		alarm_cancel(&chip->fg_esr_alarm);
+	}
+
+	return 0;
+
+undo_wake:
+	if (fast)
+		disable_irq_wake(chip->fg_esr_irq);
+	return ret;
+}
+
+static int pm8150b_fg_calibrate_esr(struct pm8150b_charger *chip)
+{
+	u8 sample[20];
+	__le16 new_delta[2];
+	int ret, measured, characterized, delta, difference;
+
+	/* Read the measured, characterized and delta words under one grant. */
+	ret = pm8150b_fg_read_sram(chip, PM8150B_FG_ESR_MEASURED, sample, sizeof(sample));
+	if (ret)
+		return ret;
+
+	measured = (s16)get_unaligned_le16(sample);
+	characterized = (s16)get_unaligned_le16(sample + 10);
+	delta = (s16)get_unaligned_le16(sample + 18);
+	difference = measured - characterized - delta / 32;
+	if (chip->fg_esr_samples)
+		difference >>= 2;
+	delta = clamp(delta + difference * 32, (int)S16_MIN, (int)S16_MAX);
+	new_delta[0] = cpu_to_le16(delta);
+	new_delta[1] = new_delta[0];
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_ESR_DELTA_DISCHG, new_delta,
+				    sizeof(new_delta));
+	if (!ret)
+		chip->fg_esr_samples++;
+	return ret;
+}
+
+static int pm8150b_fg_init_esr(struct pm8150b_charger *chip)
+{
+	const u8 pulse_threshold = 47 * 1000 / 15625;
+	const __le16 delta_threshold = cpu_to_le16(U16_MAX);
+	int ret;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_ESR_PULSE_THR, &pulse_threshold, 1);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, PM8150B_FG_ESR_PULL_DOWN, GENMASK(3, 2), BIT(2));
+	if (ret)
+		return ret;
+
+	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_ESR_DELTA_THR,
+				    &delta_threshold, sizeof(delta_threshold));
+	if (ret)
+		return ret;
+
+	return pm8150b_fg_configure_esr(chip, true);
+}
+
+static void pm8150b_fg_esr_work(struct work_struct *work)
+{
+	struct pm8150b_charger *chip = container_of(work, struct pm8150b_charger, fg_esr_work);
+	int ret;
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && !chip->suspended && chip->fg_esr_fast &&
+	    ktime_get_boottime() >= chip->fg_esr_deadline) {
+		ret = pm8150b_fg_configure_esr(chip, false);
+		if (!ret) {
+			chip->fg_esr_stop_retries = 0;
+		} else if (chip->fg_esr_stop_retries < PM8150B_FG_ESR_STOP_MAX_RETRIES) {
+			chip->fg_esr_stop_retries++;
+			dev_err(chip->dev, "Failed to end fast ESR calibration: %d\n", ret);
+			alarm_start_timer(&chip->fg_esr_alarm, ms_to_ktime(1000), true);
+		} else {
+			dev_err(chip->dev,
+				"Stopping fast ESR retry after %u failures: %d\n",
+				chip->fg_esr_stop_retries, ret);
+		}
+	}
+	__pm_relax(chip->fg_esr_ws);
+	mutex_unlock(&chip->usb_lock);
+}
+
+static void pm8150b_fg_esr_alarm(struct alarm *alarm, ktime_t now)
+{
+	struct pm8150b_charger *chip = container_of(alarm, struct pm8150b_charger, fg_esr_alarm);
+
+	__pm_stay_awake(chip->fg_esr_ws);
+	schedule_work(&chip->fg_esr_work);
+}
+
+static irqreturn_t pm8150b_fg_esr_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+	int ret = 0;
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && chip->fg_esr_fast) {
+		if (chip->fg_esr_samples < PM8150B_FG_ESR_SAMPLES)
+			ret = pm8150b_fg_calibrate_esr(chip);
+		if (!ret && chip->fg_esr_samples == PM8150B_FG_ESR_SAMPLES)
+			ret = pm8150b_fg_configure_esr(chip, false);
+		if (ret)
+			dev_err_ratelimited(chip->dev, "Failed to calibrate ESR: %d\n", ret);
+	}
+	mutex_unlock(&chip->usb_lock);
+
+	return IRQ_HANDLED;
 }
 
 static int pm8150b_fg_full_capacity(struct pm8150b_charger *chip, __le16 raw)
@@ -725,12 +1545,17 @@ static int pm8150b_fg_read_health(struct pm8150b_charger *chip)
 		return ret;
 
 	chip->fg_nominal_uah = pm8150b_fg_full_capacity(chip, nominal);
+	if (chip->fg_profile_reloaded) {
+		/* A freshly loaded battery profile supersedes prior SDAM learned capacity. */
+		chip->fg_health.capacity = 0;
+		chip->fg_health.calibrated = 0;
+	}
 	capacity = chip->fg_health.capacity;
 	calibrated = chip->fg_health.calibrated == PM8150B_FG_SDAM_CALIBRATED;
 	if (!pm8150b_fg_full_capacity(chip, capacity) ||
 	    (capacity == nominal && !calibrated)) {
 		calibrated = false;
-		reg = chip->fg_dma_alg_wait ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
+		reg = chip->fg_gen4_v1 ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
 		ret = pm8150b_fg_read_sram(chip, reg, &capacity, sizeof(capacity));
 		if (ret)
 			return ret;
@@ -763,7 +1588,7 @@ static int pm8150b_fg_charge_counter(struct pm8150b_charger *chip, int *charge_u
 	if (!chip->fg_nominal_uah)
 		return -ENODATA;
 
-	reg = chip->fg_dma_alg_wait ? PM8150B_FG_CC_SOC_V1 : PM8150B_FG_CC_SOC_V2;
+	reg = chip->fg_gen4_v1 ? PM8150B_FG_CC_SOC_V1 : PM8150B_FG_CC_SOC_V2;
 	ret = pm8150b_fg_read_sram(chip, reg, &raw, sizeof(raw));
 	if (ret)
 		return ret;
@@ -783,7 +1608,7 @@ static int pm8150b_fg_begin_learning(struct pm8150b_charger *chip,
 	u32 soc, cc;
 	int baseline, ret;
 
-	batt_reg = chip->fg_dma_alg_wait ? PM8150B_FG_BATT_SOC_V1 : PM8150B_FG_BATT_SOC_V2;
+	batt_reg = chip->fg_gen4_v1 ? PM8150B_FG_BATT_SOC_V1 : PM8150B_FG_BATT_SOC_V2;
 	ret = pm8150b_fg_read_sram(chip, batt_reg, &raw, sizeof(raw));
 	if (ret)
 		return ret;
@@ -791,7 +1616,7 @@ static int pm8150b_fg_begin_learning(struct pm8150b_charger *chip,
 	if (DIV_ROUND_CLOSEST_ULL((u64)soc * 100, U32_MAX) > PM8150B_FG_LEARN_MAX_SOC)
 		return 0;
 
-	cap_reg = chip->fg_dma_alg_wait ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
+	cap_reg = chip->fg_gen4_v1 ? PM8150B_FG_ACT_CAP_V1 : PM8150B_FG_ACT_CAP_V2;
 	ret = pm8150b_fg_read_sram(chip, cap_reg, &cap_raw, sizeof(cap_raw));
 	if (ret)
 		return ret;
@@ -802,7 +1627,7 @@ static int pm8150b_fg_begin_learning(struct pm8150b_charger *chip,
 	/* The software coulomb counter must start at the gauge's internal SOC. */
 	cc = div_u64((u64)soc * PM8150B_FG_CC_SOC_MAX, U32_MAX);
 	raw = cpu_to_le32(cc);
-	ret = pm8150b_fg_access_sram(chip, cc_reg, &raw, sizeof(raw), true);
+	ret = pm8150b_fg_write_sram(chip, cc_reg, &raw, sizeof(raw));
 	if (ret)
 		return ret;
 
@@ -859,13 +1684,13 @@ static void pm8150b_fg_update_learning(struct pm8150b_charger *chip,
 	if (!s->present || target->disable_charging || target->suspend_input ||
 	    chip->charge_end_threshold != 100 ||
 	    target->fv_uv != chip->profile_fv_uv ||
-	    s->battery_temp_decic < PM8150B_FG_LEARN_MIN_TEMP ||
-	    s->battery_temp_decic > PM8150B_FG_LEARN_MAX_TEMP) {
+	    s->battery_raw_temp_decic < PM8150B_FG_LEARN_MIN_TEMP ||
+	    s->battery_raw_temp_decic > PM8150B_FG_LEARN_MAX_TEMP) {
 		chip->fg_learn_base_uah = 0;
 		return;
 	}
 
-	cc_reg = chip->fg_dma_alg_wait ? PM8150B_FG_CC_SOC_SW_V1 : PM8150B_FG_CC_SOC_SW_V2;
+	cc_reg = chip->fg_gen4_v1 ? PM8150B_FG_CC_SOC_SW_V1 : PM8150B_FG_CC_SOC_SW_V2;
 	if (s->phase == PM8150B_TERMINATE_CHARGE && chip->fg_learn_base_uah) {
 		baseline = chip->fg_learn_base_uah;
 		chip->fg_learn_base_uah = 0;
@@ -976,6 +1801,130 @@ unlock:
 	return ret;
 }
 
+static int pm8150b_fg_reported_capacity(struct pm8150b_charger *chip, int *capacity)
+{
+	int override = READ_ONCE(chip->fg_soc_override);
+
+	if (override < 0)
+		return pm8150b_fg_capacity(chip, capacity, NULL);
+
+	*capacity = override;
+	return 0;
+}
+
+static int pm8150b_fg_set_bsoc_irq(struct pm8150b_charger *chip, bool enable)
+{
+	int ret;
+
+	if (enable == chip->fg_bsoc_enabled)
+		return 0;
+
+	if (enable) {
+		ret = enable_irq_wake(chip->fg_bsoc_irq);
+		if (ret)
+			return ret;
+		enable_irq(chip->fg_bsoc_irq);
+	} else {
+		ret = disable_irq_wake(chip->fg_bsoc_irq);
+		if (ret)
+			return ret;
+		disable_irq_nosync(chip->fg_bsoc_irq);
+	}
+	chip->fg_bsoc_enabled = enable;
+
+	return 0;
+}
+
+static int pm8150b_fg_sync_full_soc(struct pm8150b_charger *chip)
+{
+	unsigned int batt_soc, full_soc, monotonic_soc;
+	const __le16 full = cpu_to_le16(U16_MAX);
+	__le16 bsoc;
+	int ret;
+
+	if (chip->fg_gen4_v1) {
+		batt_soc = PM8150B_FG_BATT_SOC_V1;
+		full_soc = PM8150B_FG_FULL_SOC_V1;
+		monotonic_soc = PM8150B_FG_MONOTONIC_SOC_V1;
+	} else {
+		batt_soc = PM8150B_FG_BATT_SOC_V2;
+		full_soc = PM8150B_FG_FULL_SOC_V2;
+		monotonic_soc = PM8150B_FG_MONOTONIC_SOC_V2;
+	}
+
+	ret = pm8150b_fg_begin_sram_access(chip);
+	if (!ret)
+		ret = regmap_bulk_read(chip->regmap, batt_soc + 2, &bsoc, sizeof(bsoc));
+	if (!ret)
+		ret = regmap_bulk_write(chip->regmap, full_soc, &bsoc, sizeof(bsoc));
+	if (!ret)
+		ret = regmap_bulk_write(chip->regmap, monotonic_soc, &full, sizeof(full));
+
+	return pm8150b_fg_end_sram_access(chip, ret);
+}
+
+static int pm8150b_fg_update_full_soc(struct pm8150b_charger *chip,
+				      const struct pm8150b_policy_snapshot *s)
+{
+	bool done = s->present && (s->phase == PM8150B_TERMINATE_CHARGE ||
+				   chip->termination_blocked);
+	int msoc = s->battery_capacity;
+	int rounded_soc = DIV_ROUND_CLOSEST(s->battery_soc_raw * 100, 255);
+	int ret;
+
+	if (!chip->fg_profile)
+		return 0;
+
+	ret = pm8150b_fg_set_bsoc_irq(chip, done && !s->battery_missing);
+	if (ret)
+		return ret;
+	if (s->battery_missing)
+		return 0;
+
+	if (chip->fg_vbatt_low &&
+	    s->battery_voltage_uv >= PM8150B_FG_VBATT_RECOVER_MV * 1000 &&
+	    (s->present || msoc > 0))
+		chip->fg_vbatt_low = false;
+
+	if (done && !chip->fg_charge_full && rounded_soc >= 99 &&
+	    !s->battery_temp_limited && !s->battery_overvoltage &&
+	    chip->temp_zone == PM8150B_TEMP_NORMAL)
+		chip->fg_charge_full = true;
+
+	if (chip->fg_charge_full) {
+		if (done) {
+			WRITE_ONCE(chip->fg_soc_override, chip->fg_vbatt_low ? 0 : 100);
+			return 0;
+		}
+
+		ret = pm8150b_fg_sync_full_soc(chip);
+		if (ret)
+			return ret;
+
+		chip->fg_charge_full = false;
+		chip->fg_delta_soc = rounded_soc >= 91 ? 100 - rounded_soc : 0;
+		chip->fg_maint_soc = 100;
+	} else if (chip->fg_delta_soc > 0) {
+		if (msoc >= chip->fg_maint_soc) {
+			chip->fg_delta_soc = 0;
+		} else if (msoc < chip->fg_last_msoc && chip->fg_maint_soc > 0) {
+			/* Spread the offset over subsequent 10% boundaries. */
+			chip->fg_maint_soc--;
+			if (!(msoc % 10) && chip->fg_maint_soc > 0) {
+				chip->fg_maint_soc--;
+				chip->fg_delta_soc--;
+			}
+			if (chip->fg_maint_soc <= msoc)
+				chip->fg_delta_soc = 0;
+		}
+	}
+	chip->fg_last_msoc = msoc;
+	WRITE_ONCE(chip->fg_soc_override, chip->fg_vbatt_low ? 0 :
+		   chip->fg_delta_soc > 0 ? chip->fg_maint_soc : -1);
+
+	return 0;
+}
+
 static int pm8150b_fg_voltage(struct pm8150b_charger *chip, int *voltage)
 {
 	u16 raw;
@@ -1002,6 +1951,41 @@ static int pm8150b_fg_current(struct pm8150b_charger *chip, int *current_ua)
 	}
 
 	return ret;
+}
+
+static int pm8150b_fg_compensate_temp(struct pm8150b_charger *chip, int raw, bool charging)
+{
+	const typeof(*pm8150b_alphaplus_temp_offsets) *table = pm8150b_alphaplus_temp_offsets;
+	const unsigned int count = ARRAY_SIZE(pm8150b_alphaplus_temp_offsets);
+	unsigned int i;
+	int temp = raw, current_ua, current_ma;
+
+	if (!chip->alphaplus)
+		return raw;
+
+	if (READ_ONCE(chip->fg_skip_boot_temp)) {
+		if (raw <= -300)
+			return 250;
+		WRITE_ONCE(chip->fg_skip_boot_temp, false);
+	}
+
+	for (i = 0; i < count && raw >= table[i].temp; i++)
+		;
+	if (!i)
+		temp += table[0].offset;
+	else if (i == count)
+		temp += table[count - 1].offset;
+	else
+		temp += table[i - 1].offset +
+			(raw - table[i - 1].temp) * (table[i].offset - table[i - 1].offset) /
+			(table[i].temp - table[i - 1].temp);
+
+	if (charging && !pm8150b_fg_current(chip, &current_ua) && current_ua > 0) {
+		current_ma = current_ua / 1000;
+		temp -= div_s64((s64)current_ma * current_ma * 30, 10000000);
+	}
+
+	return temp;
 }
 
 static int pm8150b_fg_power(struct pm8150b_charger *chip, int *power_uw)
@@ -1903,6 +2887,18 @@ static int pm8150b_read_wireless_input(struct pm8150b_charger *chip,
 	return 0;
 }
 
+static int pm8150b_read_charge_phase(struct pm8150b_charger *chip, int *phase)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(chip->regmap, PM8150B_CHGR_STATUS_1, &status);
+	if (!ret)
+		*phase = status & PM8150B_CHGR_STATUS_MASK;
+
+	return ret;
+}
+
 static int pm8150b_read_policy_snapshot(struct pm8150b_charger *chip,
 					struct pm8150b_policy_snapshot *s)
 {
@@ -1923,9 +2919,15 @@ static int pm8150b_read_policy_snapshot(struct pm8150b_charger *chip,
 				 &s->source_current_max_ua);
 	if (ret)
 		return ret;
-	ret = pm8150b_fg_read_temp(chip, &s->battery_temp_decic);
+	ret = pm8150b_fg_read_temp(chip, &s->battery_raw_temp_decic);
 	if (ret)
 		return ret;
+	ret = pm8150b_read_charge_phase(chip, &s->phase);
+	if (ret)
+		return ret;
+	s->battery_temp_decic = pm8150b_fg_compensate_temp(chip, s->battery_raw_temp_decic,
+						s->phase >= PM8150B_TRICKLE_CHARGE &&
+						s->phase <= PM8150B_TAPER_CHARGE);
 	ret = pm8150b_fg_voltage(chip, &s->battery_voltage_uv);
 	if (ret)
 		return ret;
@@ -1973,18 +2975,6 @@ static int pm8150b_read_policy_snapshot(struct pm8150b_charger *chip,
 	}
 
 	return 0;
-}
-
-static int pm8150b_read_charge_phase(struct pm8150b_charger *chip, int *phase)
-{
-	unsigned int status;
-	int ret;
-
-	ret = regmap_read(chip->regmap, PM8150B_CHGR_STATUS_1, &status);
-	if (!ret)
-		*phase = status & PM8150B_CHGR_STATUS_MASK;
-
-	return ret;
 }
 
 static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
@@ -2173,6 +3163,60 @@ static int pm8150b_wireless_recover(struct pm8150b_charger *chip,
 
 static int pm8150b_sync_typec_supply(struct pm8150b_charger *chip);
 
+static void pm8150b_termination_alarm(struct alarm *alarm, ktime_t now)
+{
+	struct pm8150b_charger *chip = container_of(alarm, struct pm8150b_charger,
+						   termination_alarm);
+
+	WRITE_ONCE(chip->termination_pending, true);
+	__pm_stay_awake(chip->termination_ws);
+	mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+}
+
+static void pm8150b_update_termination(struct pm8150b_charger *chip,
+				       const struct pm8150b_policy_snapshot *s,
+				       struct pm8150b_policy_target *target)
+{
+	int override = READ_ONCE(chip->fg_soc_override);
+	int capacity = override >= 0 ? override : s->battery_capacity;
+	ktime_t now;
+	int vmax = chip->voltage_max_design_uv;
+	int upper_limit, delay;
+
+	WRITE_ONCE(chip->termination_pending, false);
+	now = ktime_get_boottime();
+
+	if (!s->present || capacity < 100) {
+		if (chip->termination_deadline)
+			alarm_cancel(&chip->termination_alarm);
+		chip->termination_deadline = 0;
+		chip->termination_blocked = false;
+		return;
+	}
+
+	if (!chip->termination_deadline && s->phase == PM8150B_TERMINATE_CHARGE) {
+		chip->termination_deadline = ktime_add_ms(now, PM8150B_TERM_ENTRY_SECS * 1000);
+		alarm_start_timer(&chip->termination_alarm, chip->termination_deadline, false);
+	}
+
+	if (chip->termination_deadline && now >= chip->termination_deadline) {
+		upper_limit = vmax + ((s->phase == PM8150B_FULLON_CHARGE ||
+				       s->phase == PM8150B_TAPER_CHARGE) ? 20000 : 10000);
+		if (s->battery_voltage_uv < vmax - 50000)
+			chip->termination_blocked = false;
+		else if (s->battery_voltage_uv >= upper_limit)
+			chip->termination_blocked = true;
+
+		delay = chip->termination_blocked ? PM8150B_TERM_EXIT_SECS :
+						   PM8150B_TERM_ENTRY_SECS;
+		chip->termination_deadline = ktime_add_ms(now, delay * 1000);
+		alarm_start_timer(&chip->termination_alarm, chip->termination_deadline, false);
+	}
+
+	if (chip->termination_blocked)
+		target->suspend_input = true;
+}
+
 static int pm8150b_update_input(struct pm8150b_charger *chip)
 {
 	struct pm8150b_policy_snapshot s;
@@ -2203,16 +3247,26 @@ static int pm8150b_update_input(struct pm8150b_charger *chip)
 		chip->bvp_next_step = 0;
 		chip->bvp_fcc_ua = 0;
 	}
-	ret = pm8150b_read_charge_phase(chip, &chip->charge_phase);
+	chip->charge_phase = s.phase;
+	ret = pm8150b_fg_update_rslow(chip, s.battery_raw_temp_decic);
 	if (ret)
-		return ret;
-	s.phase = chip->charge_phase;
+		dev_err_ratelimited(chip->dev, "Failed to update FG Rslow coefficients: %d\n", ret);
+	ret = pm8150b_fg_update_cutoff_ki(chip, &s);
+	if (ret)
+		dev_err_ratelimited(chip->dev, "Failed to update FG cutoff coefficient: %d\n",
+				    ret);
 	ret = pm8150b_fg_set_smb_measure(chip,
 					 s.present &&
 					 s.phase != PM8150B_TERMINATE_CHARGE);
 	if (ret)
 		return ret;
 	pm8150b_calculate_policy(chip, &s, &target);
+	if (chip->alphaplus) {
+		ret = pm8150b_fg_update_full_soc(chip, &s);
+		if (ret)
+			dev_err_ratelimited(chip->dev, "Failed to update FG full SOC: %d\n", ret);
+		pm8150b_update_termination(chip, &s, &target);
+	}
 	pm8150b_limit_dc_current(chip, &s, &target);
 
 	if (!s.usb_present) {
@@ -2247,6 +3301,7 @@ static void pm8150b_policy_work(struct work_struct *work)
 		mutex_unlock(&chip->usb_lock);
 		return;
 	}
+
 	ret = pm8150b_update_input(chip);
 	/* Feeding is conditional on a complete, successful policy update. */
 	if (!ret)
@@ -2295,13 +3350,19 @@ static void pm8150b_policy_work(struct work_struct *work)
 	}
 	present = chip->input_present || chip->wireless_present || chip->wireless_ept_after;
 
+	if (READ_ONCE(chip->termination_pending))
+		delay_ms = 0;
+
 	power_supply_changed(chip->usb);
 	if (chip->wireless)
 		power_supply_changed(chip->wireless);
 	power_supply_changed(chip->battery);
-	if (!READ_ONCE(chip->shutting_down) && (ret || present))
+	if (!READ_ONCE(chip->shutting_down) &&
+	    (ret || present || READ_ONCE(chip->termination_pending)))
 		mod_delayed_work(system_dfl_wq, &chip->policy_work,
 				 msecs_to_jiffies(delay_ms));
+	if (!READ_ONCE(chip->termination_pending))
+		__pm_relax(chip->termination_ws);
 	mutex_unlock(&chip->usb_lock);
 }
 
@@ -2639,15 +3700,26 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 		val->intval = chip->technology;
 		return 0;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		return pm8150b_fg_capacity(chip, &val->intval, NULL);
+		return pm8150b_fg_reported_capacity(chip, &val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return pm8150b_fg_voltage(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return pm8150b_fg_current(chip, &val->intval);
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		return pm8150b_fg_power(chip, &val->intval);
-	case POWER_SUPPLY_PROP_TEMP:
-		return pm8150b_fg_read_temp(chip, &val->intval);
+	case POWER_SUPPLY_PROP_TEMP: {
+		int status, temp;
+
+		ret = pm8150b_fg_read_temp(chip, &temp);
+		if (ret)
+			return ret;
+		status = POWER_SUPPLY_STATUS_UNKNOWN;
+		if (chip->alphaplus)
+			pm8150b_battery_status(chip, &status);
+		val->intval = pm8150b_fg_compensate_temp(chip, temp,
+						       status == POWER_SUPPLY_STATUS_CHARGING);
+		return 0;
+	}
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		return pm8150b_fg_charge_counter(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
@@ -2668,7 +3740,7 @@ static int pm8150b_battery_get_property(struct power_supply *psy,
 		    psp == POWER_SUPPLY_PROP_ENERGY_NOW) {
 			int capacity;
 
-			ret = pm8150b_fg_capacity(chip, &capacity, NULL);
+			ret = pm8150b_fg_reported_capacity(chip, &capacity);
 			if (ret)
 				return ret;
 			val->intval = DIV_ROUND_CLOSEST_ULL((u64)capacity * full, 100);
@@ -3146,6 +4218,14 @@ static int pm8150b_enable_safety(struct pm8150b_charger *chip)
 	if (ret)
 		return ret;
 
+	if (chip->alphaplus) {
+		ret = regmap_update_bits(chip->regmap, PM8150B_DCDC_ENG_SDCDC_CFG5,
+					 PM8150B_DCDC_BOOST_THRESH,
+					 PM8150B_DCDC_BOOST_THRESH_3P6V);
+		if (ret)
+			return ret;
+	}
+
 	ret = regmap_update_bits(chip->regmap, PM8150B_WDOG_TIMEOUT_CFG,
 				 PM8150B_WDOG_BITE_DISABLE_CHARGING |
 				 PM8150B_WDOG_SNARL_TIMEOUT_MASK |
@@ -3171,22 +4251,35 @@ static irqreturn_t pm8150b_changed_irq(int irq, void *data)
 {
 	struct pm8150b_charger *chip = data;
 
-	power_supply_changed(chip->battery);
-	power_supply_changed(chip->usb);
+	if (!READ_ONCE(chip->shutting_down)) {
+		power_supply_changed(chip->battery);
+		power_supply_changed(chip->usb);
+	}
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t pm8150b_soc_delta_irq(int irq, void *data)
 {
 	struct pm8150b_charger *chip = data;
+	int ret;
 
 	/* Evaluate end/resume charge thresholds as soon as SOC changes. */
 	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && !chip->suspended && chip->fg_profile &&
+	    !chip->fg_esr_fast && !chip->fg_esr_retried && chip->fg_esr_samples < 3) {
+		ret = pm8150b_fg_configure_esr(chip, true);
+		if (!ret)
+			chip->fg_esr_retried = true;
+		else
+			dev_err_ratelimited(chip->dev, "Failed to retry fast ESR calibration: %d\n",
+					    ret);
+	}
 	if (!chip->shutting_down && !chip->suspended &&
-	    (chip->input_present || chip->wireless_present))
+	    (chip->input_present || chip->wireless_present || chip->fg_delta_soc > 0))
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	mutex_unlock(&chip->usb_lock);
-	power_supply_changed(chip->battery);
+	if (!READ_ONCE(chip->shutting_down))
+		power_supply_changed(chip->battery);
 	return IRQ_HANDLED;
 }
 
@@ -3195,11 +4288,20 @@ static irqreturn_t pm8150b_usb_update_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down)
+	if (!chip->shutting_down && !chip->suspended)
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	mutex_unlock(&chip->usb_lock);
 
 	return pm8150b_changed_irq(irq, data);
+}
+
+static irqreturn_t pm8150b_batt_temp_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+
+	WRITE_ONCE(chip->fg_skip_boot_temp, false);
+
+	return pm8150b_usb_update_irq(irq, data);
 }
 
 static irqreturn_t pm8150b_wireless_detect_irq(int irq, void *data)
@@ -3215,7 +4317,7 @@ static irqreturn_t pm8150b_wireless_detect_irq(int irq, void *data)
 			dev_err_ratelimited(chip->dev, "Failed to clear DC input override: %d\n",
 					    ret);
 	}
-	if (!chip->shutting_down)
+	if (!chip->shutting_down && !chip->suspended)
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	mutex_unlock(&chip->usb_lock);
 
@@ -3251,7 +4353,8 @@ static irqreturn_t pm8150b_dcin_uv_irq(int irq, void *data)
 	chip->dc_icl_ua = max_t(int, ((int)raw - 1) * PM8150B_DC_ICL_STEP_UA,
 				 PM8150B_DC_ICL_MIN_UA);
 	chip->dc_icl_next_step = jiffies + msecs_to_jiffies(PM8150B_DC_ICL_RETRY_MS);
-	mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	if (!chip->suspended)
+		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 out:
 	mutex_unlock(&chip->usb_lock);
 	return IRQ_HANDLED;
@@ -3264,7 +4367,8 @@ static irqreturn_t pm8150b_dcin_vashdn_irq(int irq, void *data)
 	mutex_lock(&chip->usb_lock);
 	if (!chip->shutting_down) {
 		chip->dc_recover_after = jiffies + msecs_to_jiffies(PM8150B_DC_VASHDN_DELAY_MS);
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+		if (!chip->suspended)
+			mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	}
 	mutex_unlock(&chip->usb_lock);
 
@@ -3276,10 +4380,11 @@ static irqreturn_t pm8150b_charge_state_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down)
+	if (!chip->shutting_down && !chip->suspended)
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	mutex_unlock(&chip->usb_lock);
-	power_supply_changed(chip->battery);
+	if (!READ_ONCE(chip->shutting_down))
+		power_supply_changed(chip->battery);
 
 	return IRQ_HANDLED;
 }
@@ -3356,24 +4461,66 @@ static irqreturn_t pm8150b_usbin_uv_irq(int irq, void *data)
 	if (ret)
 		dev_warn(chip->dev, "Failed to handle USBIN UV storm: %d\n", ret);
 
-	mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	if (!chip->suspended)
+		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 out:
 	mutex_unlock(&chip->usb_lock);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t pm8150b_wdog_snarl_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+
+	if (!READ_ONCE(chip->shutting_down))
+		power_supply_changed(chip->battery);
+
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t pm8150b_wdog_bark_irq(int irq, void *data)
 {
 	struct pm8150b_charger *chip = data;
-	int ret;
 
-	/* Renew the hardware lease before returning from the IRQ. */
-	ret = regmap_write(chip->regmap, PM8150B_WDOG_PET,
-			   PM8150B_WDOG_PET_BIT);
-	if (ret)
-		dev_err_ratelimited(chip->dev,
-				    "Failed to pet charger watchdog: %d\n", ret);
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && !chip->suspended)
+		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	mutex_unlock(&chip->usb_lock);
 
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t pm8150b_fg_soc_ready_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+	unsigned int status;
+
+	/* soc-ready is EDGE_BOTH; ignore the falling edge at restart entry. */
+	if (!regmap_read(chip->regmap, PM8150B_FG_BATT_SOC_INT_RT_STS, &status) &&
+	    (status & PM8150B_FG_SOC_READY_BIT))
+		complete(&chip->fg_soc_ready);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t pm8150b_fg_vbatt_low_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+	int voltage;
+
+	mutex_lock(&chip->usb_lock);
+	if (!chip->shutting_down && chip->fg_profile &&
+	    (!chip->fg_last_restart ||
+	     ktime_ms_delta(ktime_get(), chip->fg_last_restart) >=
+	     PM8150B_FG_RESTART_SETTLE_MS) &&
+	    !pm8150b_fg_voltage(chip, &voltage) &&
+	    voltage < PM8150B_FG_CUTOFF_MV * 1000) {
+		chip->fg_vbatt_low = true;
+		WRITE_ONCE(chip->fg_soc_override, 0);
+	}
+	mutex_unlock(&chip->usb_lock);
+
+	if (!READ_ONCE(chip->shutting_down))
+		power_supply_changed(chip->battery);
 	return IRQ_HANDLED;
 }
 
@@ -3382,6 +4529,32 @@ static irqreturn_t pm8150b_fg_mem_attn_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	complete(&chip->fg_mem_attn);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t pm8150b_fg_mem_xcp_irq(int irq, void *data)
+{
+	struct pm8150b_charger *chip = data;
+	unsigned int status;
+	int ret, status_ret;
+
+	mutex_lock(&chip->fg_lock);
+	pm_stay_awake(chip->dev);
+
+	status_ret = regmap_read(chip->regmap, PM8150B_FG_MEM_INT_RT_STS, &status);
+	ret = pm8150b_fg_clear_dma_errors(chip);
+	if (ret)
+		dev_err_ratelimited(chip->dev, "Failed to clear FG DMA errors: %d\n", ret);
+
+	ret = status_ret;
+	if (!ret && (status & PM8150B_FG_IMA_XCP))
+		ret = pm8150b_fg_clear_ima_errors(chip);
+	if (ret)
+		dev_err_ratelimited(chip->dev, "Failed to recover FG IMA interface: %d\n", ret);
+
+	pm_relax(chip->dev);
+	mutex_unlock(&chip->fg_lock);
+
 	return IRQ_HANDLED;
 }
 
@@ -3401,6 +4574,8 @@ static int pm8150b_setup_irq(struct platform_device *pdev, int irq, const char *
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to request %s IRQ\n", name);
+	if (flags & IRQF_NO_AUTOEN)
+		irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
 	if (!wake)
 		return 0;
 
@@ -3412,6 +4587,39 @@ static int pm8150b_setup_irq(struct platform_device *pdev, int irq, const char *
 	return devm_add_action_or_reset(&pdev->dev,
 					pm8150b_disable_irq_wake,
 					(void *)(unsigned long)irq);
+}
+
+static int pm8150b_fg_request_soc_ready_irq(struct platform_device *pdev,
+					    struct pm8150b_charger *chip)
+{
+	chip->fg_soc_ready_irq = platform_get_irq_byname(pdev, "soc-ready");
+	if (chip->fg_soc_ready_irq < 0)
+		return chip->fg_soc_ready_irq;
+
+	return pm8150b_setup_irq(pdev, chip->fg_soc_ready_irq, "soc-ready",
+				 pm8150b_fg_soc_ready_irq, IRQF_NO_AUTOEN, false);
+}
+
+static int pm8150b_fg_request_runtime_irqs(struct platform_device *pdev,
+					   struct pm8150b_charger *chip)
+{
+	int ret;
+
+	chip->fg_esr_irq = platform_get_irq_byname(pdev, "esr-delta");
+	if (chip->fg_esr_irq < 0)
+		return chip->fg_esr_irq;
+
+	ret = pm8150b_setup_irq(pdev, chip->fg_esr_irq, "esr-delta",
+				pm8150b_fg_esr_irq, IRQF_NO_AUTOEN, false);
+	if (ret)
+		return ret;
+
+	chip->fg_bsoc_irq = platform_get_irq_byname(pdev, "bsoc-delta");
+	if (chip->fg_bsoc_irq < 0)
+		return chip->fg_bsoc_irq;
+
+	return pm8150b_setup_irq(pdev, chip->fg_bsoc_irq, "bsoc-delta",
+				 pm8150b_charge_state_irq, IRQF_NO_AUTOEN, false);
 }
 
 static int pm8150b_request_irq(struct platform_device *pdev, const char *name,
@@ -3433,8 +4641,34 @@ static void pm8150b_stop(void *data)
 	mutex_lock(&chip->usb_lock);
 	chip->shutting_down = true;
 	mutex_unlock(&chip->usb_lock);
+	alarm_cancel(&chip->termination_alarm);
+	alarm_cancel(&chip->fg_esr_alarm);
+	cancel_work_sync(&chip->fg_esr_work);
 	cancel_delayed_work_sync(&chip->policy_work);
+	__pm_relax(chip->fg_esr_ws);
+	__pm_relax(chip->termination_ws);
+
 	mutex_lock(&chip->usb_lock);
+	if (chip->fg_bsoc_enabled)
+		pm8150b_fg_set_bsoc_irq(chip, false);
+	if (chip->fg_esr_fast) {
+		ret = pm8150b_fg_configure_esr(chip, false);
+		if (ret) {
+			dev_warn(chip->dev, "Failed to restore slow ESR calibration: %d\n", ret);
+			disable_irq_wake(chip->fg_esr_irq);
+			disable_irq_nosync(chip->fg_esr_irq);
+			chip->fg_esr_fast = false;
+		}
+	}
+	ret = pm8150b_fg_set_bsoc_irq(chip, false);
+	if (ret)
+		dev_warn(chip->dev, "Failed to disable FG BSOC wake IRQ: %d\n", ret);
+	if (chip->fg_charge_full) {
+		ret = pm8150b_fg_sync_full_soc(chip);
+		if (ret)
+			dev_warn(chip->dev, "Failed to save FG full SOC: %d\n", ret);
+		chip->fg_charge_full = false;
+	}
 	pm8150b_stop_charging(chip);
 	if (chip->charging_state_valid && !chip->charging_enabled) {
 		ret = regmap_update_bits(chip->regmap, PM8150B_WDOG_CFG,
@@ -3528,6 +4762,21 @@ static int pm8150b_init_wireless(struct platform_device *pdev,
 				 IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING, true);
 }
 
+static void pm8150b_unregister_wakeup_source(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
+static int pm8150b_register_wakeup_source(struct device *dev, const char *name,
+					  struct wakeup_source **ws)
+{
+	*ws = wakeup_source_register(dev, name);
+	if (!*ws)
+		return -ENOMEM;
+
+	return devm_add_action_or_reset(dev, pm8150b_unregister_wakeup_source, *ws);
+}
+
 static int pm8150b_probe(struct platform_device *pdev)
 {
 	const struct pm8150b_board_data *board;
@@ -3542,14 +4791,28 @@ static int pm8150b_probe(struct platform_device *pdev)
 	chip->dev = &pdev->dev;
 	board = of_device_get_match_data(chip->dev);
 	if (board) {
+		if (!alarmtimer_get_rtcdev())
+			return dev_err_probe(chip->dev, -EPROBE_DEFER, "RTC alarm unavailable\n");
+		chip->alphaplus = true;
 		chip->board_thermal = board->thermal;
 		chip->battery_model = board->battery_model;
+		ret = pm8150b_register_wakeup_source(chip->dev, "pm8150b-esr", &chip->fg_esr_ws);
+		if (ret)
+			return ret;
+		ret = pm8150b_register_wakeup_source(chip->dev, "pm8150b-termination",
+						     &chip->termination_ws);
+		if (ret)
+			return ret;
 	}
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
 		return dev_err_probe(chip->dev, -ENODEV, "PMIC regmap not found\n");
 	mutex_init(&chip->fg_lock);
 	init_completion(&chip->fg_mem_attn);
+	init_completion(&chip->fg_soc_ready);
+	INIT_WORK(&chip->fg_esr_work, pm8150b_fg_esr_work);
+	alarm_init(&chip->fg_esr_alarm, ALARM_BOOTTIME, pm8150b_fg_esr_alarm);
+	alarm_init(&chip->termination_alarm, ALARM_BOOTTIME, pm8150b_termination_alarm);
 	mutex_init(&chip->adc_lock);
 	mutex_init(&chip->usb_lock);
 	INIT_DELAYED_WORK(&chip->policy_work, pm8150b_policy_work);
@@ -3559,6 +4822,7 @@ static int pm8150b_probe(struct platform_device *pdev)
 	chip->gadget_current_limit_ua = -1;
 	chip->gadget_current_limit_valid = false;
 	chip->fg_smb_measure_enabled = -1;
+	chip->fg_soc_override = -1;
 	chip->temp_zone = PM8150B_TEMP_NORMAL;
 	chip->charge_start_threshold = 0;
 	chip->charge_end_threshold = 100;
@@ -3625,9 +4889,29 @@ static int pm8150b_probe(struct platform_device *pdev)
 				     "Invalid qcom,auto-recharge-soc\n");
 	chip->auto_recharge_soc = raw;
 
+	ret = devm_device_init_wakeup(chip->dev);
+	if (ret)
+		return ret;
+
 	ret = pm8150b_fg_init(chip);
 	if (ret)
-		return dev_err_probe(chip->dev, ret, "Failed to initialize FG DMA\n");
+		return dev_err_probe(chip->dev, ret, "Failed to initialize fuel gauge\n");
+
+	ret = pm8150b_request_irq(pdev, "ima-xcp", pm8150b_fg_mem_xcp_irq, false);
+	if (ret)
+		return ret;
+
+	if (chip->alphaplus) {
+		ret = pm8150b_fg_request_soc_ready_irq(pdev, chip);
+		if (ret)
+			return ret;
+		ret = pm8150b_fg_init_profile(chip);
+		if (ret)
+			return dev_err_probe(chip->dev, ret, "Failed to load battery profile\n");
+	}
+	ret = pm8150b_request_irq(pdev, "dma-xcp", pm8150b_fg_mem_xcp_irq, false);
+	if (ret)
+		return ret;
 
 	config.drv_data = chip;
 	config.fwnode = dev_fwnode(chip->dev);
@@ -3663,9 +4947,6 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(chip->dev, ret, "Failed to disable parallel charger\n");
 
-	ret = devm_device_init_wakeup(chip->dev);
-	if (ret)
-		return ret;
 	ret = pm8150b_init_wireless(pdev, chip);
 	if (ret)
 		return ret;
@@ -3679,13 +4960,8 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/*
-	 * The charger state machine toggles several times per second while
-	 * charging; waking on every transition defeats suspend. Policy reruns
-	 * on resume and hardware JEITA plus the watchdog stay armed.
-	 */
 	ret = pm8150b_request_irq(pdev, "chg-state-change",
-				  pm8150b_charge_state_irq, false);
+				  pm8150b_charge_state_irq, chip->alphaplus);
 	if (ret)
 		return ret;
 	ret = pm8150b_request_irq(pdev, "bat-temp",
@@ -3704,16 +4980,27 @@ static int pm8150b_probe(struct platform_device *pdev)
 				  pm8150b_usbin_uv_irq, true);
 	if (ret)
 		return ret;
-	/* SOC_UPDATE fires for each measurement, even without an SOC change. */
-	ret = pm8150b_request_irq(pdev, "msoc-delta", pm8150b_soc_delta_irq, false);
+	ret = pm8150b_request_irq(pdev, "msoc-delta", pm8150b_soc_delta_irq, chip->alphaplus);
 	if (ret)
 		return ret;
 	ret = pm8150b_request_irq(pdev, "batt-temp-delta",
-				  pm8150b_usb_update_irq, true);
+				  pm8150b_batt_temp_irq, true);
 	if (ret)
 		return ret;
+	if (chip->alphaplus) {
+		ret = pm8150b_fg_request_runtime_irqs(pdev, chip);
+		if (ret)
+			return ret;
+		ret = pm8150b_request_irq(pdev, "vbatt-low", pm8150b_fg_vbatt_low_irq, true);
+		if (ret)
+			return ret;
+	}
 	ret = pm8150b_request_irq(pdev, "wdog-bark",
 				  pm8150b_wdog_bark_irq, true);
+	if (ret)
+		return ret;
+	ret = pm8150b_request_irq(pdev, "wdog-snarl",
+				  pm8150b_wdog_snarl_irq, true);
 	if (ret)
 		return ret;
 	ret = pm8150b_request_irq(pdev, "temp-change",
@@ -3751,6 +5038,8 @@ static int pm8150b_probe(struct platform_device *pdev)
 		return ret;
 	mutex_lock(&chip->usb_lock);
 	ret = pm8150b_update_input(chip);
+	if (!ret && chip->fg_profile)
+		ret = pm8150b_fg_init_esr(chip);
 	if (!ret) {
 		chip->shutting_down = false;
 		mod_delayed_work(system_dfl_wq, &chip->policy_work,
@@ -3781,6 +5070,7 @@ static int pm8150b_prepare(struct device *dev)
 	mutex_lock(&chip->usb_lock);
 	chip->suspended = true;
 	mutex_unlock(&chip->usb_lock);
+	cancel_work_sync(&chip->fg_esr_work);
 	cancel_delayed_work_sync(&chip->policy_work);
 
 	return 0;
@@ -3792,8 +5082,11 @@ static void pm8150b_complete(struct device *dev)
 
 	mutex_lock(&chip->usb_lock);
 	chip->suspended = false;
-	if (!chip->shutting_down)
+	if (!chip->shutting_down) {
+		if (chip->fg_esr_fast && ktime_get_boottime() >= chip->fg_esr_deadline)
+			schedule_work(&chip->fg_esr_work);
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+	}
 	mutex_unlock(&chip->usb_lock);
 	/* All consumers have resumed; include their cached limit requests. */
 	flush_delayed_work(&chip->policy_work);
