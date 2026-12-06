@@ -998,7 +998,7 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 	active_corner = max(this_active_corner, peer_active_corner);
 
 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
-				 active_corner > pd->active_corner);
+				 true);
 	if (ret)
 		return ret;
 
