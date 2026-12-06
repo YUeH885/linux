@@ -390,10 +390,16 @@ static inline u64 fastrpc_sid_offset(struct fastrpc_channel_ctx *cctx,
 	return (u64)sctx->sid << cctx->soc_data->sid_pos;
 }
 
-static void fastrpc_unmap_iova_alias(struct fastrpc_iova_alias *alias)
+static void fastrpc_unmap_iova_alias(struct device *dev,
+				     struct fastrpc_iova_alias *alias)
 {
-	if (alias->size)
+	/*
+	 * After DSP SSR depopulates session devices, IOMMU tears down the
+	 * default domain even while get_device(dev) keeps struct device alive.
+	 */
+	if (alias->size && dev && iommu_get_domain_for_dev(dev) == alias->domain)
 		iommu_unmap(alias->domain, alias->iova, alias->size);
+	alias->domain = NULL;
 	alias->size = 0;
 }
 
@@ -438,7 +444,7 @@ static int fastrpc_map_iova_alias(struct fastrpc_user *fl, struct device *dev,
 	return 0;
 
 err_unmap:
-	fastrpc_unmap_iova_alias(alias);
+	fastrpc_unmap_iova_alias(dev, alias);
 	return err;
 }
 
@@ -466,7 +472,7 @@ static void fastrpc_free_map(struct kref *ref)
 				return;
 			}
 		}
-		fastrpc_unmap_iova_alias(&map->alias);
+		fastrpc_unmap_iova_alias(map->attach->dev, &map->alias);
 		dma_buf_unmap_attachment_unlocked(map->attach, map->table,
 						  DMA_BIDIRECTIONAL);
 		dma_buf_detach(map->buf, map->attach);
@@ -511,7 +517,7 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 
 	spin_lock(&fl->lock);
 	list_for_each_entry(map, &fl->maps, node) {
-		if (map->fd != fd || map->buf != buf)
+		if (map->legacy_mmap || map->fd != fd || map->buf != buf)
 			continue;
 
 		if (take_ref) {
@@ -536,7 +542,7 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 	if (!buf)
 		return;
 
-	fastrpc_unmap_iova_alias(&buf->alias);
+	fastrpc_unmap_iova_alias(buf->dev, &buf->alias);
 	dma_free_coherent(buf->dev, buf->size, buf->virt, buf->dma_handle);
 	put_device(buf->dev);
 	mutex_destroy(&buf->lock);
@@ -1080,7 +1086,7 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 	return 0;
 
 unmap_err:
-	fastrpc_unmap_iova_alias(&map->alias);
+	fastrpc_unmap_iova_alias(map->attach->dev, &map->alias);
 	dma_buf_unmap_attachment_unlocked(map->attach, map->table, DMA_BIDIRECTIONAL);
 map_err:
 	dma_buf_detach(map->buf, map->attach);
@@ -1184,7 +1190,13 @@ static int fastrpc_create_maps(struct fastrpc_invoke_ctx *ctx)
 				 ctx->args[i].length, ctx->args[i].attr, &ctx->maps[i]);
 		}
 		if (err) {
+			int j;
+
 			dev_err(dev, "Error Creating map %d\n", err);
+			for (j = ctx->nbufs; j < i; j++) {
+				fastrpc_map_put(ctx->maps[j]);
+				ctx->maps[j] = NULL;
+			}
 			return -EINVAL;
 		}
 
@@ -1515,8 +1527,6 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 				   struct fastrpc_invoke_args *args)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
-	struct fastrpc_buf *buf, *b;
-
 	int err = 0;
 
 	if (!fl->sctx)
@@ -1586,13 +1596,19 @@ bail:
 	}
 
 	if (err == -ERESTARTSYS) {
+		LIST_HEAD(interrupted);
+		unsigned long flags;
+
 		spin_lock(&fl->lock);
 		ctx->interrupted = true;
-		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
-			list_del(&buf->node);
-			list_add_tail(&buf->node, &fl->cctx->invoke_interrupted_mmaps);
-		}
+		list_splice_tail_init(&fl->mmaps, &interrupted);
 		spin_unlock(&fl->lock);
+
+		if (!list_empty(&interrupted)) {
+			spin_lock_irqsave(&fl->cctx->lock, flags);
+			list_splice_tail(&interrupted, &fl->cctx->invoke_interrupted_mmaps);
+			spin_unlock_irqrestore(&fl->cctx->lock, flags);
+		}
 	}
 
 	if (err)
@@ -2201,7 +2217,7 @@ static int fastrpc_req_munmap_dma_buf(struct fastrpc_user *fl,
 	spin_lock(&fl->lock);
 	list_for_each_entry(iter, &fl->maps, node) {
 		if (iter->legacy_mmap && iter->raddr == req->vaddrout &&
-		    iter->len == req->size) {
+		    iter->len == req->size && !fastrpc_map_get(iter)) {
 			map = iter;
 			map->raddr = 0;
 			break;
@@ -2220,6 +2236,7 @@ static int fastrpc_req_munmap_dma_buf(struct fastrpc_user *fl,
 	} else {
 		fastrpc_map_put(map);
 	}
+	fastrpc_map_put(map);
 
 	return err;
 }
@@ -2392,6 +2409,7 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
 	struct fastrpc_map *map = NULL, *iter, *m;
 	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
+	u64 raddr = 0;
 	int err = 0;
 	u32 sc;
 	struct device *dev = fl->sctx->dev;
@@ -2399,8 +2417,11 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 	spin_lock(&fl->lock);
 	list_for_each_entry_safe(iter, m, &fl->maps, node) {
 		if (!iter->legacy_mmap && (req->fd < 0 || iter->fd == req->fd) &&
-		    iter->raddr == req->vaddr) {
+		    iter->raddr && iter->raddr == req->vaddr &&
+		    !fastrpc_map_get(iter)) {
 			map = iter;
+			raddr = iter->raddr;
+			iter->raddr = 0;
 			break;
 		}
 	}
@@ -2414,7 +2435,7 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 
 	req_msg.client_id = fl->client_id;
 	req_msg.len = map->len;
-	req_msg.vaddrin = map->raddr;
+	req_msg.vaddrin = raddr;
 	req_msg.fd = map->fd;
 
 	args[0].ptr = (u64) (uintptr_t) &req_msg;
@@ -2424,9 +2445,14 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
 				      &args[0]);
 	if (err) {
-		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
+		spin_lock(&fl->lock);
+		map->raddr = raddr;
+		spin_unlock(&fl->lock);
+		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n", map->fd, raddr);
+		fastrpc_map_put(map);
 		return err;
 	}
+	fastrpc_map_put(map);
 	fastrpc_map_put(map);
 
 	return 0;
@@ -2947,8 +2973,10 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	if (cctx->secure_fdevice)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
 
+	spin_lock_irqsave(&cctx->lock, flags);
 	list_for_each_entry_safe(buf, b, &cctx->invoke_interrupted_mmaps, node)
-		list_del(&buf->node);
+		list_del_init(&buf->node);
+	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	if (cctx->remote_heap_size && cctx->vmcount) {
 		u64 src_perms = 0;
