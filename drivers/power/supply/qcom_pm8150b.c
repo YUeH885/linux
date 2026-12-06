@@ -3484,7 +3484,7 @@ static int pm8150b_typec_notifier(struct notifier_block *nb,
 		return NOTIFY_DONE;
 	/* The worker owns hardware writes and reads a fresh TCPM snapshot. */
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down)
+	if (!chip->shutting_down && !chip->suspended)
 		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
 	mutex_unlock(&chip->usb_lock);
 	return NOTIFY_OK;
@@ -4749,17 +4749,10 @@ static int pm8150b_init_wireless(struct platform_device *pdev,
 		.drv_data = chip,
 		.fwnode = dev_fwnode(chip->dev),
 	};
-	struct idtp9222 *receiver;
 	int ret;
 
-	if (!device_property_present(chip->dev, "qcom,wireless-receiver"))
+	if (!chip->receiver)
 		return 0;
-
-	receiver = devm_idtp9222_get(chip->dev, "qcom,wireless-receiver");
-	if (IS_ERR(receiver))
-		return dev_err_probe(chip->dev, PTR_ERR(receiver),
-				     "Failed to get wireless power receiver\n");
-	chip->receiver = receiver;
 
 	ret = pm8150b_set_dc_input(chip, true, 0);
 	if (ret)
@@ -4946,6 +4939,27 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Resolve all deferrable dependencies before registering power supplies;
+	 * otherwise dwc3/tcpm can grab a reference to chip->usb before a deferred
+	 * rollback unregisters it.
+	 */
+	ret = pm8150b_fg_read_health(chip);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret)
+		dev_warn(chip->dev, "Failed to read battery health data: %d\n", ret);
+
+	if (device_property_present(chip->dev, "qcom,wireless-receiver")) {
+		struct idtp9222 *receiver;
+
+		receiver = devm_idtp9222_get(chip->dev, "qcom,wireless-receiver");
+		if (IS_ERR(receiver))
+			return dev_err_probe(chip->dev, PTR_ERR(receiver),
+					     "Failed to get wireless power receiver\n");
+		chip->receiver = receiver;
+	}
+
 	config.drv_data = chip;
 	config.fwnode = dev_fwnode(chip->dev);
 	chip->usb = devm_power_supply_register(chip->dev, &pm8150b_usb_desc,
@@ -4957,11 +4971,6 @@ static int pm8150b_probe(struct platform_device *pdev)
 	ret = pm8150b_load_battery_info(chip);
 	if (ret)
 		return dev_err_probe(chip->dev, ret, "Failed to read battery parameters\n");
-	ret = pm8150b_fg_read_health(chip);
-	if (ret == -EPROBE_DEFER)
-		return ret;
-	if (ret)
-		dev_warn(chip->dev, "Failed to read battery health data: %d\n", ret);
 	ret = pm8150b_clamp_profile(chip);
 	if (ret)
 		return dev_err_probe(chip->dev, ret,
@@ -5104,6 +5113,8 @@ static int pm8150b_prepare(struct device *dev)
 	chip->suspended = true;
 	mutex_unlock(&chip->usb_lock);
 	cancel_work_sync(&chip->fg_esr_work);
+	/* Relax in case fg_esr_alarm armed the wakeup source right before cancel. */
+	__pm_relax(chip->fg_esr_ws);
 	cancel_delayed_work_sync(&chip->policy_work);
 
 	return 0;
