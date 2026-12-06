@@ -252,17 +252,34 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
  * function is called, since otherwise the device may immediately become
  * used again even before this function exits.
  */
+static bool tcs_is_hw_idle(struct rsc_drv *drv, int tcs_id)
+{
+	return read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id) != 0;
+}
+
+static bool tcs_group_is_hw_idle(struct rsc_drv *drv, int type)
+{
+	const struct tcs_group *tcs = &drv->tcs[type];
+	int m;
+
+	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
+		if (!tcs_is_hw_idle(drv, m))
+			return false;
+	}
+
+	return true;
+}
+
 static void tcs_invalidate(struct rsc_drv *drv, int type)
 {
 	int m;
 	struct tcs_group *tcs = &drv->tcs[type];
 
-	/* Caller ensures nobody else is running so no lock */
-	if (bitmap_empty(tcs->slots, MAX_TCS_SLOTS))
-		return;
-
-	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++)
+	/* Caller ensures nobody else is running and hardware TCSes are idle. */
+	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
 		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], m, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], m, 0);
+	}
 
 	bitmap_zero(tcs->slots, MAX_TCS_SLOTS);
 }
@@ -274,11 +291,18 @@ static void tcs_invalidate(struct rsc_drv *drv, int type)
  * The caller must ensure that no other RPMH actions are happening when this
  * function is called, since otherwise the device may immediately become
  * used again even before this function exits.
+ *
+ * Return: 0 on success, or -EBUSY if any sleep/wake TCS is still busy in HW.
  */
-void rpmh_rsc_invalidate(struct rsc_drv *drv)
+int rpmh_rsc_invalidate(struct rsc_drv *drv)
 {
+	if (!tcs_group_is_hw_idle(drv, SLEEP_TCS) ||
+	    !tcs_group_is_hw_idle(drv, WAKE_TCS))
+		return -EBUSY;
+
 	tcs_invalidate(drv, SLEEP_TCS);
 	tcs_invalidate(drv, WAKE_TCS);
+	return 0;
 }
 
 /**
@@ -459,7 +483,10 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 skip:
 		/* Reclaim the TCS */
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
-		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], i, 0);
+		writel(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+		/* Ensure MMIO clears land before marking the TCS idle. */
+		readl(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 		spin_lock(&drv->lock);
 		clear_bit(i, drv->tcs_in_use);
 		/*
@@ -494,6 +521,7 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 	u32 msgid;
 	u32 cmd_msgid = CMD_MSGID_LEN;
 	u32 cmd_enable = 0;
+	u32 cmd_complete;
 	struct tcs_cmd *cmd;
 	int i, j;
 
@@ -502,9 +530,14 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 	if (!msg->is_read)
 		cmd_msgid |= CMD_MSGID_WRITE;
 
+	cmd_complete = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL],
+				    tcs_id);
+
 	for (i = 0, j = cmd_id; i < msg->num_cmds; i++, j++) {
 		cmd = &msg->cmds[i];
 		cmd_enable |= BIT(j);
+		if (cmd->wait)
+			cmd_complete |= BIT(j);
 		msgid = cmd_msgid;
 		/*
 		 * Additionally, if the cmd->wait is set, make the command
@@ -519,6 +552,8 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 		trace_rpmh_send_msg(drv, tcs_id, msg->state, j, msgid, cmd);
 	}
 
+	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], tcs_id,
+		      cmd_complete);
 	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
 }
@@ -788,8 +823,12 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
 
 	max = tcs->offset + tcs->num_tcs;
 	set = find_next_bit(drv->tcs_in_use, max, tcs->offset);
+	if (set < max)
+		return true;
 
-	return set < max;
+	return !tcs_group_is_hw_idle(drv, ACTIVE_TCS) ||
+	       !tcs_group_is_hw_idle(drv, WAKE_TCS) ||
+	       !tcs_group_is_hw_idle(drv, SLEEP_TCS);
 }
 
 /**
@@ -814,7 +853,7 @@ int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 
 	/* Find the earliest hrtimer wakeup from online cpus */
 	wakeup = dev_pm_genpd_get_next_hrtimer(drv->dev);
-	if (wakeup == KTIME_MAX)
+	if (wakeup >= ktime_set(KTIME_SEC_MAX, 0))
 		goto exit;
 
 	/* Find the relative wakeup in kernel time scale */
@@ -832,6 +871,8 @@ int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 	/* Convert the wakeup to arch timer scale without 64-bit multiply overflow */
 	wakeup_cycles = mul_u64_u32_div(wakeup_us, arch_timer_get_rate(), USEC_PER_SEC);
 	wakeup_cycles += arch_timer_read_counter();
+	if ((wakeup_cycles >> RSC_DRV_CTL_TCS_DATA_SIZE) > RSC_DRV_CTL_TCS_DATA_HI_MASK)
+		wakeup_cycles = ~0ULL;
 
 exit:
 	lo = wakeup_cycles & RSC_DRV_CTL_TCS_DATA_LO_MASK;
@@ -947,13 +988,19 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
 				unsigned long action, void *v)
 {
 	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
+	int ret = NOTIFY_OK;
 
-	/* We don't need to lock as genpd on/off are serialized */
-	if ((action == GENPD_NOTIFY_PRE_OFF) &&
-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+	if (action != GENPD_NOTIFY_PRE_OFF)
+		return NOTIFY_OK;
+
+	if (!spin_trylock(&drv->lock))
 		return NOTIFY_BAD;
 
-	return NOTIFY_OK;
+	if (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client))
+		ret = NOTIFY_BAD;
+
+	spin_unlock(&drv->lock);
+	return ret;
 }
 
 static void rpmh_rsc_pd_detach(void *data)
