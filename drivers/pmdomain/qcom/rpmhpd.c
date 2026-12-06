@@ -165,6 +165,22 @@ static struct rpmhpd mmcx_ao_w_cx_parent = {
 	.res_name = "mmcx.lvl",
 };
 
+static struct rpmhpd mmcx_ao_w_cx_mx_parent;
+static struct rpmhpd mmcx_w_cx_mx_parent = {
+	.pd = { .name = "mmcx", },
+	.peer = &mmcx_ao_w_cx_mx_parent,
+	.parent = &cx_w_mx_parent.pd,
+	.res_name = "mmcx.lvl",
+};
+
+static struct rpmhpd mmcx_ao_w_cx_mx_parent = {
+	.pd = { .name = "mmcx_ao", },
+	.active_only = true,
+	.peer = &mmcx_w_cx_mx_parent,
+	.parent = &cx_ao_w_mx_parent.pd,
+	.res_name = "mmcx.lvl",
+};
+
 static struct rpmhpd mss = {
 	.pd = { .name = "mss", },
 	.res_name = "mss.lvl",
@@ -494,8 +510,8 @@ static struct rpmhpd *sm8150_rpmhpds[] = {
 	[SM8150_GFX] = &gfx,
 	[SM8150_LCX] = &lcx,
 	[SM8150_LMX] = &lmx,
-	[SM8150_MMCX] = &mmcx,
-	[SM8150_MMCX_AO] = &mmcx_ao,
+	[SM8150_MMCX] = &mmcx_w_cx_mx_parent,
+	[SM8150_MMCX_AO] = &mmcx_ao_w_cx_mx_parent,
 	[SM8150_MSS] = &mss,
 	[SM8150_MX] = &mx,
 	[SM8150_MX_AO] = &mx_ao,
