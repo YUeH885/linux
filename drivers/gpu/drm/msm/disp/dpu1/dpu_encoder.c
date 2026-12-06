@@ -1042,6 +1042,20 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 		/* skip if is already OFF or IDLE, resources are off already */
 		else if (dpu_enc->rc_state == DPU_ENC_RC_STATE_OFF ||
 				dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE) {
+			/*
+			 * Leave DSI idle ULPS before phys_cmd_disable() resets
+			 * the CTL and before panel/host teardown sends DCS
+			 * commands, avoiding repeated ULPS/PLL bounces during
+			 * screen-off.
+			 */
+			if (!is_vid_mode &&
+			    dpu_enc->rc_state == DPU_ENC_RC_STATE_IDLE) {
+				ret = dpu_encoder_dsi_set_idle(dpu_enc, false);
+				if (ret)
+					DPU_ERROR_ENC(dpu_enc,
+						      "DSI idle exit failed on pre-stop: %d\n",
+						      ret);
+			}
 			DRM_DEBUG_KMS("id:%u, sw_event:%d, rc in %d state\n",
 				      DRMID(drm_enc), sw_event,
 				      dpu_enc->rc_state);

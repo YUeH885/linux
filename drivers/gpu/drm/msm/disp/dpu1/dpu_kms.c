@@ -1453,6 +1453,16 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 
+	/*
+	 * Quiesce the DPU IRQ before disabling DPU clocks so a late or
+	 * spurious interrupt cannot read unclocked DPU registers even when
+	 * the parent MDSS stays awake.
+	 */
+	if (dpu_kms->base.irq_requested && !dpu_kms->irq_disabled) {
+		disable_irq(dpu_kms->base.irq);
+		dpu_kms->irq_disabled = true;
+	}
+
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
 	for (i = 0; i < dpu_kms->num_paths; i++)
@@ -1482,6 +1492,11 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 
 	drm_for_each_encoder(encoder, ddev)
 		dpu_encoder_virt_runtime_resume(encoder);
+
+	if (dpu_kms->irq_disabled) {
+		dpu_kms->irq_disabled = false;
+		enable_irq(dpu_kms->base.irq);
+	}
 
 	return rc;
 }
