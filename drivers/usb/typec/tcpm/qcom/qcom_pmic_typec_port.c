@@ -817,6 +817,13 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 	if (ret)
 		goto done;
 
+	ret = regmap_update_bits(pmic_typec_port->regmap,
+				 pmic_typec_port->base + DEBUG_ACCESS_SRC_CFG_REG,
+				 EN_UNORIENTED_DEBUG_ACCESS_SRC,
+				 EN_UNORIENTED_DEBUG_ACCESS_SRC);
+	if (ret)
+		goto done;
+
 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
 	pmic_typec_port->tcpm_port = tcpm_port;
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
