@@ -11,6 +11,7 @@
 #include <linux/irqchip.h>
 #include <linux/irqdomain.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -197,6 +198,16 @@ static void pdc_reg_write(int reg, u32 i, u32 val)
 	pdc_base_reg_write(pdc->base, reg, i, val);
 }
 
+static void pdc_reg_write_sync(int reg, u32 i, u32 val)
+{
+	void __iomem *addr = pdc->base + reg + i * sizeof(u32);
+	u32 reg_val;
+
+	/* PDC sits in the slower AOSS clock domain; poll until the write lands. */
+	writel_relaxed(val, addr);
+	readl_poll_timeout_atomic(addr, reg_val, reg_val == val, 5, 500);
+}
+
 static u32 pdc_reg_read(int reg, u32 i)
 {
 	return readl_relaxed(pdc->base + reg + i * sizeof(u32));
@@ -255,7 +266,7 @@ static void pdc_enable_intr_bank(int pin_out, bool on)
 	if (pdc->x1e_quirk)
 		pdc_x1e_irq_enable_write(index, enable);
 	else
-		pdc_reg_write(pdc->regs->irq_en_reg, index, enable);
+		pdc_reg_write_sync(pdc->regs->irq_en_reg, index, enable);
 }
 
 static void pdc_clear_gpio_cfg(int pin_out)
@@ -404,7 +415,7 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
 
 	old_pdc_type = pdc_reg_read(pdc->regs->irq_cfg_reg, d->hwirq);
 	pdc_type |= (old_pdc_type & ~pdc->cfg_fields->irq_type);
-	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
+	pdc_reg_write_sync(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
 
 	ret = irq_chip_set_type_parent(d, type);
 	if (ret)
@@ -462,7 +473,7 @@ static int qcom_pdc_gic_secondary_set_type(struct irq_data *d, unsigned int type
 
 	old_pdc_type = pdc_reg_read(pdc->regs->irq_cfg_reg, d->hwirq);
 	pdc_type |= (old_pdc_type & ~pdc->cfg_fields->irq_type);
-	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
+	pdc_reg_write_sync(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
 
 	/*
 	 * PDC forwards GPIOs as level high to GIC in secondary
