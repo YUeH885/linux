@@ -53,6 +53,21 @@
 	};
 
 	reserved-memory {
+		/*
+		 * Close gaps inside stock xbl_aop_mem (0x85e00000..0x85f40000) and
+		 * removed_regions (0x86200000..0x8b700000) so Linux never maps or
+		 * allocates pages backed by TZ/XPU-protected physical ranges.
+		 */
+		xbl_aop_reserved_mem: memory@85e40000 {
+			reg = <0x0 0x85e40000 0x0 0xc0000>;
+			no-map;
+		};
+
+		removed_mem: memory@89d00000 {
+			reg = <0x0 0x89d00000 0x0 0x1a00000>;
+			no-map;
+		};
+
 		cdsp_protected_mem: memory@a4c00000 {
 			reg = <0x0 0xa4c00000 0x0 0x4000000>;
 			no-map;
@@ -743,6 +758,8 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			/* Match stock ufsphy_mem vdda-phy-always-on so UFS PHY never loses 0.88V in suspend. */
+			regulator-always-on;
 		};
 
 		vreg_l6a_1p2: ldo6 {
