@@ -1984,7 +1984,6 @@
 		pon@800 {
 			compatible = "qcom,pm8150b-pon";
 			qcom,s3-debounce = <128>;
-			qcom,s3-src = "kpdpwr-and-resin";
 			status = "okay";
 		};
 
