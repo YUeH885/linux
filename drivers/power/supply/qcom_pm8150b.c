@@ -2985,7 +2985,12 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 	int batvolt_threshold_ua;
 
 	target->disable_charging = false;
-	target->suspend_input = !s->present || (!s->wireless && !chip->typec_online);
+	/*
+	 * Match downstream smb5 behavior when unplugged: keep USBIN_SUSPEND=0,
+	 * CHGR_ENABLE=1, and a 100 mA standby ICL rather than asserting
+	 * USBIN_SUSPEND and turning off the charging gate on battery discharge.
+	 */
+	target->suspend_input = s->present && !s->wireless && !chip->typec_online;
 	chip->temp_zone = pm8150b_next_temp_zone(chip->temp_zone,
 						 s->battery_temp_decic);
 	target->fcc_ua = chip->profile_fcc_ua;
@@ -3053,29 +3058,33 @@ static void pm8150b_calculate_policy(struct pm8150b_charger *chip,
 	if (chip->bvp_fcc_ua)
 		target->fcc_ua = min(target->fcc_ua, chip->bvp_fcc_ua);
 
-	target->input_current_ua = s->source_current_max_ua;
-	if (!s->wireless && s->usb_type == POWER_SUPPLY_USB_TYPE_SDP &&
-	    pm8150b_use_gadget_limit(chip->typec_online, chip->typec_current_max_ua)) {
-		int gadget_limit = chip->gadget_current_limit_ua;
+	if (!s->present) {
+		target->input_current_ua = PM8150B_USB_ICL_UNKNOWN_UA;
+	} else {
+		target->input_current_ua = s->source_current_max_ua;
+		if (!s->wireless && s->usb_type == POWER_SUPPLY_USB_TYPE_SDP &&
+		    pm8150b_use_gadget_limit(chip->typec_online, chip->typec_current_max_ua)) {
+			int gadget_limit = chip->gadget_current_limit_ua;
 
-		/* USB 2.0 SDP is limited to 100 mA until configuration completes. */
-		if (!chip->gadget_current_limit_valid)
-			gadget_limit = PM8150B_USB_ICL_SDP_INITIAL_UA;
-		target->input_current_ua = min(target->input_current_ua, gadget_limit);
-	}
-	target->input_current_ua = clamp(target->input_current_ua, 0,
-					 PM8150B_USB_ICL_FAST_5V_UA);
-	target->input_current_ua = rounddown(target->input_current_ua,
-					     PM8150B_USB_ICL_STEP_UA);
-	if (!s->wireless && s->aicl_max_reached)
-		target->input_current_ua = min(target->input_current_ua,
-					     PM8150B_USB_ICL_UNKNOWN_UA);
-	if (s->die_temp_rst)
-		target->input_current_ua = min(target->input_current_ua,
-					     PM8150B_DIE_TEMP_ICL_LIMIT_UA);
-	if (target->input_current_ua < PM8150B_USB_ICL_UNKNOWN_UA) {
-		target->suspend_input = true;
-		target->disable_charging = true;
+			/* USB 2.0 SDP is limited to 100 mA until configuration completes. */
+			if (!chip->gadget_current_limit_valid)
+				gadget_limit = PM8150B_USB_ICL_SDP_INITIAL_UA;
+			target->input_current_ua = min(target->input_current_ua, gadget_limit);
+		}
+		target->input_current_ua = clamp(target->input_current_ua, 0,
+						 PM8150B_USB_ICL_FAST_5V_UA);
+		target->input_current_ua = rounddown(target->input_current_ua,
+						     PM8150B_USB_ICL_STEP_UA);
+		if (!s->wireless && s->aicl_max_reached)
+			target->input_current_ua = min(target->input_current_ua,
+						     PM8150B_USB_ICL_UNKNOWN_UA);
+		if (s->die_temp_rst)
+			target->input_current_ua = min(target->input_current_ua,
+						     PM8150B_DIE_TEMP_ICL_LIMIT_UA);
+		if (target->input_current_ua < PM8150B_USB_ICL_UNKNOWN_UA) {
+			target->suspend_input = true;
+			target->disable_charging = true;
+		}
 	}
 
 	if (chip->charge_end_threshold >= 100) {
