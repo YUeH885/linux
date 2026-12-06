@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -145,14 +146,6 @@ enum {
  *  |                      ......                       |
  *  +---------------------------------------------------+
  */
-
-#define USECS_TO_CYCLES(time_usecs)			\
-	xloops_to_cycles((time_usecs) * 0x10C7UL)
-
-static inline unsigned long xloops_to_cycles(u64 xloops)
-{
-	return (xloops * loops_per_jiffy * HZ) >> 32;
-}
 
 static u32 rpmh_rsc_reg_offset_ver_2_7[] = {
 	[RSC_DRV_TCS_OFFSET]		= 672,
@@ -806,14 +799,14 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
  * Writes maximum wakeup cycles when called from suspend.
  * Writes earliest hrtimer wakeup when called from idle.
  */
-void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
+int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 {
 	ktime_t now, wakeup;
-	u64 wakeup_us, wakeup_cycles = ~0;
+	u64 wakeup_us, wakeup_cycles = ~0ULL;
 	u32 lo, hi;
 
 	if (!drv->tcs[CONTROL_TCS].num_tcs || !drv->genpd_nb.notifier_call)
-		return;
+		return 0;
 
 	/* Set highest time when system (timekeeping) is suspended */
 	if (system_state == SYSTEM_SUSPEND)
@@ -821,14 +814,23 @@ void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 
 	/* Find the earliest hrtimer wakeup from online cpus */
 	wakeup = dev_pm_genpd_get_next_hrtimer(drv->dev);
+	if (wakeup == KTIME_MAX)
+		goto exit;
 
 	/* Find the relative wakeup in kernel time scale */
 	now = ktime_get();
+	if (!ktime_after(wakeup, now)) {
+		/*
+		 * An hrtimer is already due; abort cluster power-off instead of
+		 * underflowing wakeup_us into a far-future PDC wakeup timer.
+		 */
+		return -EBUSY;
+	}
 	wakeup = ktime_sub(wakeup, now);
 	wakeup_us = ktime_to_us(wakeup);
 
-	/* Convert the wakeup to arch timer scale */
-	wakeup_cycles = USECS_TO_CYCLES(wakeup_us);
+	/* Convert the wakeup to arch timer scale without 64-bit multiply overflow */
+	wakeup_cycles = mul_u64_u32_div(wakeup_us, arch_timer_get_rate(), USEC_PER_SEC);
 	wakeup_cycles += arch_timer_read_counter();
 
 exit:
@@ -838,7 +840,8 @@ exit:
 	hi |= RSC_DRV_CTL_TCS_DATA_HI_VALID;
 
 	writel_relaxed(lo, drv->base + RSC_DRV_CTL_TCS_DATA_LO);
-	writel_relaxed(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+	writel(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+	return 0;
 }
 
 /**
