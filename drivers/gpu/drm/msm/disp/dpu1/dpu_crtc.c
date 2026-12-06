@@ -300,6 +300,9 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 	/* last scan line before VSYNC */
 	vfp_end = mode->crtc_vtotal;
 
+	if (pm_runtime_get_if_in_use(crtc->dev->dev) <= 0)
+		return false;
+
 	if (stime)
 		*stime = ktime_get();
 
@@ -317,6 +320,8 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 
 	if (etime)
 		*etime = ktime_get();
+
+	pm_runtime_put(crtc->dev->dev);
 
 	return true;
 }
@@ -1194,6 +1199,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
 									      crtc);
+	struct msm_drm_private *priv = crtc->dev->dev_private;
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct drm_encoder *encoder;
@@ -1216,6 +1222,13 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 
 	/* Disable/save vblank irq handling */
 	drm_crtc_vblank_off(crtc);
+
+	/*
+	 * msm_crtc_disable_vblank() runs asynchronously on kms->wq; flush it
+	 * before clearing encoder->crtc and dropping DPU runtime PM so it
+	 * neither leaks vblank_refcount nor touches powered-off DPU registers.
+	 */
+	flush_workqueue(priv->kms->wq);
 
 	drm_for_each_encoder_mask(encoder, crtc->dev,
 				  old_crtc_state->encoder_mask) {

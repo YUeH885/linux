@@ -389,9 +389,18 @@ int dpu_core_perf_crtc_update(struct drm_crtc *crtc,
 
 		trace_dpu_core_perf_update_clk(kms->dev, !crtc->enabled, clk_rate);
 
-		/* If we're going offline, PM callbacks will disable the clocks instead */
-		if (!clk_rate)
+		/*
+		 * Park MDP clock at the minimum OPP before going offline so the
+		 * next MDSS runtime resume cannot re-enable a high clock rate
+		 * while MMCX is only at dispcc's LOW_SVS floor.
+		 */
+		if (!clk_rate) {
+			ret = dev_pm_opp_set_rate(&kms->pdev->dev, 1);
+			if (ret)
+				DPU_ERROR("failed to park core clock rate: %d\n", ret);
+			kms->perf.core_clk_rate = 0;
 			return 0;
+		}
 
 		clk_rate = min(clk_rate, kms->perf.max_core_clk_rate);
 		ret = dev_pm_opp_set_rate(&kms->pdev->dev, clk_rate);
