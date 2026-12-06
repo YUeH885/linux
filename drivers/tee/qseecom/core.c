@@ -493,8 +493,7 @@ static int qseecom_tee_session_add(struct qseecom_tee_context *ctxdata,
  * application the boot chain loaded, which this driver cannot unload and which
  * therefore cannot be replaced underneath it.
  */
-static bool qseecom_tee_app_current(struct qseecom_tee *qtee, u32 app_id,
-				    u32 gen)
+static bool qseecom_tee_app_get_by_id(struct qseecom_tee *qtee, u32 app_id, u32 gen)
 {
 	struct qseecom_tee_app *app;
 
@@ -503,9 +502,12 @@ static bool qseecom_tee_app_current(struct qseecom_tee *qtee, u32 app_id,
 
 	guard(mutex)(&qtee->apps_lock);
 
-	list_for_each_entry(app, &qtee->apps, node)
-		if (app->app_id == app_id)
-			return app->gen == gen;
+	list_for_each_entry(app, &qtee->apps, node) {
+		if (app->app_id == app_id && app->gen == gen) {
+			app->users++;
+			return true;
+		}
+	}
 
 	return false;
 }
@@ -513,7 +515,7 @@ static bool qseecom_tee_app_current(struct qseecom_tee *qtee, u32 app_id,
 static int qseecom_tee_app_remember(struct qseecom_tee *qtee, const char *name,
 				    u32 app_id, u32 *gen)
 {
-	struct qseecom_tee_app *app, *old;
+	struct qseecom_tee_app *app, *old, *tmp;
 
 	app = kzalloc_obj(*app);
 	if (!app)
@@ -548,11 +550,10 @@ static int qseecom_tee_app_remember(struct qseecom_tee *qtee, const char *name,
 	 * what makes an id lookup answer about the application that holds it
 	 * now rather than about a dead one that got there first.
 	 */
-	list_for_each_entry(old, &qtee->apps, node) {
+	list_for_each_entry_safe(old, tmp, &qtee->apps, node) {
 		if (!strcmp(old->name, name) || old->app_id == app_id) {
 			list_del(&old->node);
 			kfree(old);
-			break;
 		}
 	}
 
@@ -962,28 +963,26 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
 		return -EINVAL;
 
 	/*
-	 * The application this session names may have been unloaded since,
-	 * and TZ reuses application ids. Without this the command would be
-	 * delivered to whatever now holds the id -- an unprivileged client's
-	 * request arriving at a trusted application it never opened.
+	 * Hold a reference across the SCM send so a concurrent close_session
+	 * cannot unload the application and allow TZ to reuse app_id in flight.
 	 */
-	if (!qseecom_tee_app_current(ctxdata->qtee, app_id, app_gen))
+	if (!qseecom_tee_app_get_by_id(ctxdata->qtee, app_id, app_gen))
 		return -ENOENT;
 
 	ret = qseecom_tee_memref(&param[0], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT,
 				 &req, &req_size);
 	if (ret)
-		return ret;
+		goto out_put;
 
 	ret = qseecom_tee_memref(&param[1], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT,
 				 &rsp, &rsp_size);
 	if (ret)
-		return ret;
+		goto out_put;
 
 	for (i = 2; i < arg->num_params; i += 2) {
 		ret = qseecom_tee_check_patch(&param[i], &param[i + 1], req_size);
 		if (ret)
-			return ret;
+			goto out_put;
 
 		protected |= param[i + 1].u.memref.shm->flags & TEE_SHM_DMA_BUF;
 	}
@@ -993,7 +992,7 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
 						 rsp, rsp_size, param + 2,
 						 arg->num_params - 2);
 		if (ret)
-			return ret;
+			goto out_put;
 	} else {
 		struct qcom_tzmem_pool_config bc = {
 			.policy = QCOM_TZMEM_POLICY_STATIC,
@@ -1020,20 +1019,25 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
 		 * staging buffer is sized from, and a wrapped total would size
 		 * it far too small for the copies that follow.
 		 */
-		if (need < req_size || need > QSEECOM_TEE_MAX_XFER)
-			return -EINVAL;
+		if (need < req_size || need > QSEECOM_TEE_MAX_XFER) {
+			ret = -EINVAL;
+			goto out_put;
+		}
 
 		bc.initial_size = PAGE_ALIGN(need) + PAGE_SIZE;
 		bc.max_size = bc.initial_size;
 
 		bp = qcom_tzmem_pool_new(&bc);
-		if (IS_ERR(bp))
-			return PTR_ERR(bp);
+		if (IS_ERR(bp)) {
+			ret = PTR_ERR(bp);
+			goto out_put;
+		}
 
 		b = qcom_tzmem_alloc(bp, bc.initial_size, GFP_KERNEL);
 		if (!b) {
 			qcom_tzmem_pool_free(bp);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto out_put;
 		}
 
 		memset(b, 0, bc.initial_size);
@@ -1114,7 +1118,7 @@ out_free:
 		qcom_tzmem_pool_free(bp);
 
 		if (ret)
-			return ret;
+			goto out_put;
 	}
 
 	/*
@@ -1124,7 +1128,9 @@ out_free:
 	arg->ret = 0;
 	arg->ret_origin = 0;
 
-	return 0;
+out_put:
+	qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
+	return ret;
 }
 
 /*
@@ -1255,7 +1261,10 @@ static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
 	struct qseecom_tee *qtee = ctxdata->qtee;
 	struct qseecom_tee_supp *supp = &qtee->supp;
 	struct qseecom_tee_listener *listener;
+	struct tee_shm *shm = NULL;
+	size_t sb_len = 0;
 	unsigned int i;
+	u32 id = 0;
 	u32 gen = 0;
 
 	if (*num_params < 2)
@@ -1316,6 +1325,9 @@ static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
 				 */
 				WRITE_ONCE(supp->pending, false);
 				gen = supp->req_gen;
+				id = listener->scm.id;
+				shm = listener->shm;
+				sb_len = listener->scm.sb_len;
 				goto got_request;
 			}
 		}
@@ -1333,7 +1345,7 @@ got_request:
 	 * back as a memref so the supplicant can tell which of its buffers to
 	 * look at.
 	 */
-	*func = listener->scm.id;
+	*func = id;
 	*num_params = 2;
 
 	/*
@@ -1355,9 +1367,9 @@ got_request:
 	param[0].u.value.c = 0;
 
 	param[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
-	param[1].u.memref.shm = listener->shm;
+	param[1].u.memref.shm = shm;
 	param[1].u.memref.shm_offs = 0;
-	param[1].u.memref.size = listener->scm.sb_len;
+	param[1].u.memref.size = sb_len;
 
 	return 0;
 }
@@ -1800,7 +1812,7 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
 		return -ENOMEM;
 
 	/* Held until the listener is withdrawn, so TZ's buffer cannot vanish. */
-	if (!tee_shm_get_from_id(ctx, tee_shm_get_id(shm))) {
+	if (IS_ERR(tee_shm_get_from_id(ctx, tee_shm_get_id(shm)))) {
 		kfree(listener);
 		return -EINVAL;
 	}
