@@ -1253,10 +1253,117 @@ static const struct of_device_id disp_cc_sm8250_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, disp_cc_sm8250_match_table);
 
+#define DISP_CC_MDP_CLK_GATING_REG	0x8000
+#define DISP_CC_XO_CLK_CBCR		0x605c
+#define DISP_CC_RCG_CFG_OFFSET		0x4
+#define DISP_CC_RCG_SRC_SEL_MASK	GENMASK(10, 8)
+
+struct disp_cc_sm8250_priv {
+	struct regmap *regmap;
+	bool is_sm8350;
+	u32 byte0_cfg;
+	u32 pclk0_cfg;
+	u32 byte1_cfg;
+	u32 pclk1_cfg;
+};
+
+static int (*mdss_gdsc_orig_power_on)(struct generic_pm_domain *domain);
+
+static int disp_cc_mdss_gdsc_power_on(struct generic_pm_domain *domain)
+{
+	struct gdsc *sc = container_of(domain, struct gdsc, pd);
+
+	/*
+	 * mdss_gdsc powers on before dispcc runtime-resumes via clock prepare;
+	 * keep DISP_CC_XO_CLK enabled across MMCX collapse before toggling GDSC.
+	 */
+	qcom_branch_set_clk_en(sc->regmap, DISP_CC_XO_CLK_CBCR);
+	return mdss_gdsc_orig_power_on(domain);
+}
+
+static void disp_cc_restore_pll(struct clk_alpha_pll *pll, struct regmap *regmap,
+				const struct alpha_pll_config *config, bool is_sm8350)
+{
+	u32 l_val = 0;
+
+	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], &l_val);
+	if (l_val)
+		return;
+
+	if (is_sm8350)
+		clk_lucid_5lpe_pll_configure(pll, regmap, config);
+	else
+		clk_lucid_pll_configure(pll, regmap, config);
+}
+
+static void disp_cc_restore_rcg_src(struct regmap *regmap,
+				    const struct clk_rcg2 *rcg, u32 saved_cfg)
+{
+	u32 saved_src = saved_cfg & DISP_CC_RCG_SRC_SEL_MASK;
+	u32 cur = 0;
+
+	if (!saved_src)
+		return;
+
+	regmap_read(regmap, rcg->cmd_rcgr + DISP_CC_RCG_CFG_OFFSET, &cur);
+	if (!(cur & DISP_CC_RCG_SRC_SEL_MASK))
+		regmap_update_bits(regmap, rcg->cmd_rcgr + DISP_CC_RCG_CFG_OFFSET,
+				   DISP_CC_RCG_SRC_SEL_MASK, saved_src);
+}
+
+static int disp_cc_sm8250_runtime_suspend(struct device *dev)
+{
+	struct disp_cc_sm8250_priv *priv = dev_get_drvdata(dev);
+
+	if (!priv)
+		return 0;
+
+	regmap_read(priv->regmap, disp_cc_mdss_byte0_clk_src.cmd_rcgr + DISP_CC_RCG_CFG_OFFSET,
+		    &priv->byte0_cfg);
+	regmap_read(priv->regmap, disp_cc_mdss_pclk0_clk_src.cmd_rcgr + DISP_CC_RCG_CFG_OFFSET,
+		    &priv->pclk0_cfg);
+	regmap_read(priv->regmap, disp_cc_mdss_byte1_clk_src.cmd_rcgr + DISP_CC_RCG_CFG_OFFSET,
+		    &priv->byte1_cfg);
+	regmap_read(priv->regmap, disp_cc_mdss_pclk1_clk_src.cmd_rcgr + DISP_CC_RCG_CFG_OFFSET,
+		    &priv->pclk1_cfg);
+	return 0;
+}
+
+static int disp_cc_sm8250_runtime_resume(struct device *dev)
+{
+	struct disp_cc_sm8250_priv *priv = dev_get_drvdata(dev);
+
+	if (!priv)
+		return 0;
+
+	/* Restore hardware state if MMCX collapsed while dispcc was suspended. */
+	disp_cc_restore_pll(&disp_cc_pll0, priv->regmap, &disp_cc_pll0_config,
+			    priv->is_sm8350);
+	disp_cc_restore_pll(&disp_cc_pll1, priv->regmap, &disp_cc_pll1_config,
+			    priv->is_sm8350);
+	regmap_update_bits(priv->regmap, DISP_CC_MDP_CLK_GATING_REG, 0x10, 0x10);
+	qcom_branch_set_clk_en(priv->regmap, DISP_CC_XO_CLK_CBCR);
+	disp_cc_restore_rcg_src(priv->regmap, &disp_cc_mdss_byte0_clk_src, priv->byte0_cfg);
+	disp_cc_restore_rcg_src(priv->regmap, &disp_cc_mdss_pclk0_clk_src, priv->pclk0_cfg);
+	disp_cc_restore_rcg_src(priv->regmap, &disp_cc_mdss_byte1_clk_src, priv->byte1_cfg);
+	disp_cc_restore_rcg_src(priv->regmap, &disp_cc_mdss_pclk1_clk_src, priv->pclk1_cfg);
+	return 0;
+}
+
+static const struct dev_pm_ops disp_cc_sm8250_pm_ops = {
+	RUNTIME_PM_OPS(disp_cc_sm8250_runtime_suspend,
+		       disp_cc_sm8250_runtime_resume, NULL)
+};
+
 static int disp_cc_sm8250_probe(struct platform_device *pdev)
 {
+	struct disp_cc_sm8250_priv *priv;
 	struct regmap *regmap;
 	int ret;
+
+	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
 
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret)
@@ -1271,6 +1378,8 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 		pm_runtime_put(&pdev->dev);
 		return PTR_ERR(regmap);
 	}
+	priv->regmap = regmap;
+	priv->is_sm8350 = of_device_is_compatible(pdev->dev.of_node, "qcom,sm8350-dispcc");
 
 	/* Apply differences for SM8150 and SM8350 */
 	BUILD_BUG_ON(CLK_ALPHA_PLL_TYPE_TRION != CLK_ALPHA_PLL_TYPE_LUCID);
@@ -1375,12 +1484,19 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 	}
 
 	/* Enable clock gating for MDP clocks */
-	regmap_update_bits(regmap, 0x8000, 0x10, 0x10);
+	regmap_update_bits(regmap, DISP_CC_MDP_CLK_GATING_REG, 0x10, 0x10);
 
 	/* Keep some clocks always-on */
-	qcom_branch_set_clk_en(regmap, 0x605c); /* DISP_CC_XO_CLK */
+	qcom_branch_set_clk_en(regmap, DISP_CC_XO_CLK_CBCR); /* DISP_CC_XO_CLK */
 
 	ret = qcom_cc_really_probe(&pdev->dev, &disp_cc_sm8250_desc, regmap);
+	if (!ret) {
+		if (!mdss_gdsc_orig_power_on && mdss_gdsc.pd.power_on) {
+			mdss_gdsc_orig_power_on = mdss_gdsc.pd.power_on;
+			mdss_gdsc.pd.power_on = disp_cc_mdss_gdsc_power_on;
+		}
+		platform_set_drvdata(pdev, priv);
+	}
 
 	pm_runtime_put(&pdev->dev);
 
@@ -1392,6 +1508,7 @@ static struct platform_driver disp_cc_sm8250_driver = {
 	.driver = {
 		.name = "disp_cc-sm8250",
 		.of_match_table = disp_cc_sm8250_match_table,
+		.pm = pm_ptr(&disp_cc_sm8250_pm_ops),
 	},
 };
 
