@@ -22,6 +22,10 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
 int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 		     const struct tcs_cmd *cmd, u32 *n);
 
+int rpmh_replace_batch(const struct device *dev,
+		       const struct tcs_cmd *wake_cmd, u32 *wake_n,
+		       const struct tcs_cmd *sleep_cmd, u32 *sleep_n);
+
 void rpmh_invalidate(const struct device *dev);
 
 #else
@@ -41,6 +45,13 @@ static inline int rpmh_write_async(const struct device *dev,
 static inline int rpmh_write_batch(const struct device *dev,
 				   enum rpmh_state state,
 				   const struct tcs_cmd *cmd, u32 *n)
+{ return -ENODEV; }
+
+static inline int rpmh_replace_batch(const struct device *dev,
+				     const struct tcs_cmd *wake_cmd,
+				     u32 *wake_n,
+				     const struct tcs_cmd *sleep_cmd,
+				     u32 *sleep_n)
 { return -ENODEV; }
 
 static inline void rpmh_invalidate(const struct device *dev)
