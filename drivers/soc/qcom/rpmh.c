@@ -334,12 +334,88 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
 			ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
 						       &rpm_msg->msg);
 			if (ret)
-				break;
+				return ret;
 		}
 	}
 
-	return ret;
+	return 0;
 }
+
+static struct batch_cache_req *alloc_batch_req(enum rpmh_state state,
+					       const struct tcs_cmd *cmd,
+					       const u32 *n)
+{
+	struct batch_cache_req *req;
+	int count = 0;
+	int i;
+
+	if (!cmd || !n)
+		return NULL;
+
+	while (n[count] > 0)
+		count++;
+	if (!count)
+		return NULL;
+
+	req = kzalloc(struct_size(req, rpm_msgs, count), GFP_KERNEL);
+	if (!req)
+		return ERR_PTR(-ENOMEM);
+
+	req->count = count;
+	for (i = 0; i < count; i++) {
+		__fill_rpmh_msg(&req->rpm_msgs[i], state, cmd, n[i], false);
+		cmd += n[i];
+	}
+
+	return req;
+}
+
+/**
+ * rpmh_replace_batch() - Atomically replace cached WAKE and SLEEP batches
+ * @dev:       The device making the request
+ * @wake_cmd:  Wake-set command array (or NULL to clear)
+ * @wake_n:    Zero-terminated batch sizes for @wake_cmd
+ * @sleep_cmd: Sleep-set command array (or NULL to clear)
+ * @sleep_n:   Zero-terminated batch sizes for @sleep_cmd
+ *
+ * Pre-allocates the replacement batch entries before taking cache_lock so
+ * concurrent rpmh_flush() during runtime CXSD never observes an empty or
+ * half-populated batch_cache.
+ */
+int rpmh_replace_batch(const struct device *dev,
+		       const struct tcs_cmd *wake_cmd, u32 *wake_n,
+		       const struct tcs_cmd *sleep_cmd, u32 *sleep_n)
+{
+	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
+	struct batch_cache_req *wake_req, *sleep_req, *req, *tmp;
+	LIST_HEAD(old_list);
+	unsigned long flags;
+
+	wake_req = alloc_batch_req(RPMH_WAKE_ONLY_STATE, wake_cmd, wake_n);
+	if (IS_ERR(wake_req))
+		return PTR_ERR(wake_req);
+
+	sleep_req = alloc_batch_req(RPMH_SLEEP_STATE, sleep_cmd, sleep_n);
+	if (IS_ERR(sleep_req)) {
+		kfree(wake_req);
+		return PTR_ERR(sleep_req);
+	}
+
+	spin_lock_irqsave(&ctrlr->cache_lock, flags);
+	list_splice_init(&ctrlr->batch_cache, &old_list);
+	if (wake_req)
+		list_add_tail(&wake_req->list, &ctrlr->batch_cache);
+	if (sleep_req)
+		list_add_tail(&sleep_req->list, &ctrlr->batch_cache);
+	ctrlr->dirty = true;
+	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
+
+	list_for_each_entry_safe(req, tmp, &old_list, list)
+		kfree(req);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rpmh_replace_batch);
 
 /**
  * rpmh_write_batch: Write multiple sets of RPMH commands and wait for the
@@ -486,7 +562,9 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
 	}
 
 	/* Invalidate the TCSes first to avoid stale data */
-	rpmh_rsc_invalidate(ctrlr_to_drv(ctrlr));
+	ret = rpmh_rsc_invalidate(ctrlr_to_drv(ctrlr));
+	if (ret)
+		goto exit;
 
 	/* First flush the cached batch requests */
 	ret = flush_batch(ctrlr);

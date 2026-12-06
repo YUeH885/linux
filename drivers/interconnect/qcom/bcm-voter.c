@@ -37,6 +37,10 @@ struct bcm_voter {
 	struct list_head ws_list;
 	struct list_head voter_node;
 	u32 tcs_wait;
+	struct tcs_cmd wake_cmds[MAX_BCMS];
+	struct tcs_cmd sleep_cmds[MAX_BCMS];
+	int wake_idx[MAX_VCD + 1];
+	int sleep_idx[MAX_VCD + 1];
 };
 
 static int cmp_vcd(void *priv, const struct list_head *a, const struct list_head *b)
@@ -299,8 +303,6 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	if (!commit_idx[0])
 		goto out;
 
-	rpmh_invalidate(voter->dev);
-
 	ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
 			       cmds, commit_idx);
 	if (ret) {
@@ -326,24 +328,23 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			list_del_init(&bcm->ws_list);
 	}
 
-	if (list_empty(&voter->commit_list))
-		goto out;
-
-	list_sort(NULL, &voter->commit_list, cmp_vcd);
-
-	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, cmds, commit_idx);
-
-	ret = rpmh_write_batch(voter->dev, RPMH_WAKE_ONLY_STATE, cmds, commit_idx);
-	if (ret) {
-		pr_err("Error sending WAKE RPMH requests (%d)\n", ret);
+	if (list_empty(&voter->commit_list)) {
+		rpmh_invalidate(voter->dev);
 		goto out;
 	}
 
-	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, cmds, commit_idx);
+	list_sort(NULL, &voter->commit_list, cmp_vcd);
 
-	ret = rpmh_write_batch(voter->dev, RPMH_SLEEP_STATE, cmds, commit_idx);
+	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, voter->wake_cmds,
+		     voter->wake_idx);
+	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, voter->sleep_cmds,
+		     voter->sleep_idx);
+
+	ret = rpmh_replace_batch(voter->dev,
+				 voter->wake_cmds, voter->wake_idx,
+				 voter->sleep_cmds, voter->sleep_idx);
 	if (ret) {
-		pr_err("Error sending SLEEP RPMH requests (%d)\n", ret);
+		pr_err("Error updating WAKE/SLEEP RPMH requests (%d)\n", ret);
 		goto out;
 	}
 
