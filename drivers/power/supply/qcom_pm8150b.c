@@ -929,6 +929,10 @@ static int pm8150b_fg_init(struct pm8150b_charger *chip)
 	if (ret)
 		return ret;
 
+	ret = pm8150b_fg_clear_ima_errors(chip);
+	if (ret)
+		return ret;
+
 	ret = regmap_update_bits(chip->regmap, PM8150B_FG_DMA_CTL,
 				 PM8150B_FG_ADDR_KIND, PM8150B_FG_ADDR_KIND);
 	if (ret)
@@ -2206,7 +2210,8 @@ static bool pm8150b_icl_is_usb51_step(int current_ua, unsigned int *icl_options)
 	}
 }
 
-static int pm8150b_set_usb_icl(struct pm8150b_charger *chip, int current_ua)
+static int pm8150b_set_usb_icl(struct pm8150b_charger *chip, int current_ua,
+			       bool usb_present)
 {
 	unsigned int icl_options;
 	int old_icl_ua = chip->applied_icl_ua;
@@ -2222,6 +2227,18 @@ static int pm8150b_set_usb_icl(struct pm8150b_charger *chip, int current_ua)
 			   current_ua / PM8150B_USB_ICL_STEP_UA);
 	if (ret)
 		return ret;
+
+	if (!usb_present) {
+		/*
+		 * Keep HW_AUTO_MODE (CMD_ICL_OVERRIDE=0) and avoid triggering
+		 * AICL reruns when no USB source is attached.
+		 */
+		ret = regmap_update_bits(chip->regmap, PM8150B_CMD_ICL_OVERRIDE,
+					 PM8150B_ICL_OVERRIDE, 0);
+		if (!ret)
+			chip->applied_icl_ua = current_ua;
+		return ret;
+	}
 
 	if (pm8150b_icl_is_usb51_step(current_ua, &icl_options)) {
 		ret = regmap_update_bits(chip->regmap, PM8150B_USB_ICL_OPTIONS,
@@ -2549,7 +2566,7 @@ static void pm8150b_stop_charging(struct pm8150b_charger *chip)
 
 	main_ret = pm8150b_set_charging(chip, false);
 	parallel_ret = pm8150b_disable_parallel(chip);
-	input_ret = pm8150b_set_usb_icl(chip, PM8150B_USB_ICL_UNKNOWN_UA);
+	input_ret = pm8150b_set_usb_icl(chip, PM8150B_USB_ICL_UNKNOWN_UA, false);
 	if (chip->receiver)
 		dc_ret = pm8150b_set_dc_input(chip, true, 0);
 	if (main_ret || parallel_ret || input_ret || dc_ret)
@@ -2639,7 +2656,8 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 
 	/* Apply the resolved USB source limit before changing its input voltage. */
 	ret = pm8150b_set_usb_icl(chip, s->wireless ? PM8150B_USB_ICL_UNKNOWN_UA :
-						    target->input_current_ua);
+						    target->input_current_ua,
+				  s->usb_present && !s->wireless);
 	if (ret)
 		return ret;
 	if (chip->pd_active && !s->wireless) {
@@ -2767,7 +2785,7 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 	ret = pm8150b_set_esr_fcc_control(chip, true);
 	if (ret)
 		goto parallel_failed;
-	ret = pm8150b_set_usb_icl(chip, total_icl_ua);
+	ret = pm8150b_set_usb_icl(chip, total_icl_ua, true);
 	if (ret)
 		goto parallel_failed;
 	/* Renew the secondary watchdog lease only after applying all limits. */
@@ -3241,6 +3259,7 @@ static int pm8150b_update_input(struct pm8150b_charger *chip)
 		return ret;
 	if (s.usb_present != chip->input_present) {
 		chip->input_present = s.usb_present;
+		chip->applied_icl_ua = -1;
 		chip->gadget_current_limit_ua = -1;
 		chip->gadget_current_limit_valid = false;
 		chip->parallel_enable_after = s.usb_present ?
@@ -4199,8 +4218,7 @@ static int pm8150b_enable_safety(struct pm8150b_charger *chip)
 			       PM8150B_WDOG_BARK_TIMEOUT_MASK;
 	wdog_timeout |= (chip->wd_snarl_time_cfg << 4) &
 				PM8150B_WDOG_SNARL_TIMEOUT_MASK;
-	wdog_timeout |= PM8150B_WDOG_BITE_DISABLE_CHARGING |
-			PM8150B_WDOG_BITE_TIMEOUT_8S;
+	wdog_timeout |= PM8150B_WDOG_BITE_TIMEOUT_8S;
 
 	ret = regmap_bulk_read(chip->regmap, PM8150B_CHGR_HARD_JEITA_THR,
 			       threshold, sizeof(threshold));
@@ -4488,7 +4506,7 @@ static irqreturn_t pm8150b_usbin_uv_irq(int irq, void *data)
 						  PM8150B_AICL_STORM_STEP_MV);
 	}
 	if (!ret && chip->aicl_max_reached)
-		ret = pm8150b_set_usb_icl(chip, PM8150B_USB_ICL_UNKNOWN_UA);
+		ret = pm8150b_set_usb_icl(chip, PM8150B_USB_ICL_UNKNOWN_UA, true);
 	/* AICL only reruns on a live input, so resume before restarting it. */
 	ret2 = regmap_update_bits(chip->regmap, PM8150B_USBIN_CMD_IL,
 				  PM8150B_USBIN_SUSPEND, 0);
