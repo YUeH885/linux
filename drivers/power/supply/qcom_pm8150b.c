@@ -267,6 +267,9 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_CHGR_RCHG_SOC_CFG	0x107d
 #define PM8150B_CHGR_JEITA_CFG		0x1090
 #define PM8150B_CHGR_HARD_JEITA_THR	0x1098
+#define PM8150B_CHGR_FAST_SAFETY_TIMER	0x10a2
+#define PM8150B_FAST_SAFETY_TIMER_MASK	GENMASK(1, 0)
+#define PM8150B_FAST_SAFETY_768_MIN	0x02
 #define PM8150B_AICL_ICL_STATUS		0x1108
 #define PM8150B_DCDC_FSW_SEL		0x1150
 #define PM8150B_DCDC_DC_ICL_CFG		0x118c
@@ -284,9 +287,15 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_USBIN_CMD_IL		0x1340
 #define PM8150B_CMD_ICL_OVERRIDE	0x1342
 #define PM8150B_USB_ADAPTER_ALLOW_OVERRIDE	0x1344
+#define PM8150B_TYPE_C_CFG		0x1358
+#define PM8150B_BC1P2_START_ON_CC	BIT(7)
 #define PM8150B_USB_ADAPTER_ALLOW_CFG	0x1360
 #define PM8150B_USB_OPTIONS_1_CFG	0x1362
+#define PM8150B_USB_OPTIONS_2_CFG	0x1363
+#define PM8150B_DCD_TIMEOUT_SEL		BIT(5)
+#define PM8150B_FLOAT_OPTIONS_MASK	GENMASK(2, 0)
 #define PM8150B_USB_LOAD_CFG		0x1365
+#define PM8150B_USB_LOAD_TIMING_MASK	GENMASK(3, 0)
 #define PM8150B_USB_ICL_OPTIONS		0x1366
 #define PM8150B_USB_ICL_CFG		0x1370
 #define PM8150B_USB_AICL_OPTIONS	0x1380
@@ -724,6 +733,7 @@ struct pm8150b_charger {
 	bool parallel_enabled;
 	bool parallel_uncertain;
 	bool suspended;
+	bool policy_pending;
 	int technology;
 	int charge_full_design_uah;
 	int energy_full_design_uwh;
@@ -3326,8 +3336,8 @@ static void pm8150b_run_policy(struct pm8150b_charger *chip)
 	lockdep_assert_held(&chip->usb_lock);
 
 	ret = pm8150b_update_input(chip);
-	/* Feeding is conditional on a complete, successful policy update. */
-	if (!ret)
+	/* Feed the charger watchdog only when an external input is active. */
+	if (!ret && (chip->input_present || chip->wireless_present))
 		ret = regmap_write(chip->regmap, PM8150B_WDOG_PET,
 				   PM8150B_WDOG_PET_BIT);
 	if (ret) {
@@ -3418,6 +3428,24 @@ static int pm8150b_init_protocols(struct pm8150b_charger *chip)
 		return ret;
 	ret = regmap_update_bits(chip->regmap, PM8150B_USB_OPTIONS_1_CFG,
 				 PM8150B_HVDCP_MASK, 0);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, PM8150B_USB_OPTIONS_2_CFG,
+				 PM8150B_DCD_TIMEOUT_SEL |
+				 PM8150B_FLOAT_OPTIONS_MASK, 0);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, PM8150B_TYPE_C_CFG,
+				 PM8150B_BC1P2_START_ON_CC, 0);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, PM8150B_USB_LOAD_CFG,
+				 PM8150B_USB_LOAD_TIMING_MASK, 0);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(chip->regmap, PM8150B_CHGR_FAST_SAFETY_TIMER,
+				 PM8150B_FAST_SAFETY_TIMER_MASK,
+				 PM8150B_FAST_SAFETY_768_MIN);
 	if (ret)
 		return ret;
 	ret = regmap_write(chip->regmap,
@@ -4287,6 +4315,7 @@ static void pm8150b_schedule_policy_locked(struct pm8150b_charger *chip,
 	if (chip->shutting_down)
 		return;
 	if (chip->suspended) {
+		chip->policy_pending = true;
 		pm_system_wakeup();
 		return;
 	}
@@ -4345,8 +4374,12 @@ static irqreturn_t pm8150b_batt_temp_irq(int irq, void *data)
 	struct pm8150b_charger *chip = data;
 
 	WRITE_ONCE(chip->fg_skip_boot_temp, false);
+	mutex_lock(&chip->usb_lock);
+	if (chip->input_present || chip->wireless_present)
+		pm8150b_schedule_policy_locked(chip, 0);
+	mutex_unlock(&chip->usb_lock);
 
-	return pm8150b_usb_update_irq(irq, data);
+	return pm8150b_changed_irq(irq, data);
 }
 
 static irqreturn_t pm8150b_temp_change_irq(int irq, void *data)
@@ -4356,10 +4389,12 @@ static irqreturn_t pm8150b_temp_change_irq(int irq, void *data)
 	mutex_lock(&chip->usb_lock);
 	if (!chip->shutting_down) {
 		/* Complete the policy update before prepare can quiesce it. */
-		if (!chip->suspended)
+		if (!chip->suspended) {
 			pm8150b_run_policy(chip);
-		else
+		} else {
+			chip->policy_pending = true;
 			pm_system_wakeup();
+		}
 	}
 	mutex_unlock(&chip->usb_lock);
 
@@ -4539,11 +4574,14 @@ static irqreturn_t pm8150b_wdog_bark_irq(int irq, void *data)
 
 	mutex_lock(&chip->usb_lock);
 	if (!chip->shutting_down) {
-		/* Only feed the watchdog after a complete, successful policy update. */
-		if (!chip->suspended)
+		/* Pet immediately on bark (matching downstream smb5) to prevent bite. */
+		regmap_write(chip->regmap, PM8150B_WDOG_PET, PM8150B_WDOG_PET_BIT);
+		if (!chip->suspended) {
 			pm8150b_run_policy(chip);
-		else
+		} else {
+			chip->policy_pending = true;
 			pm_system_wakeup();
+		}
 	}
 	mutex_unlock(&chip->usb_lock);
 
@@ -5037,10 +5075,6 @@ static int pm8150b_probe(struct platform_device *pdev)
 				  pm8150b_charge_state_irq, chip->alphaplus);
 	if (ret)
 		return ret;
-	ret = pm8150b_request_irq(pdev, "bat-temp",
-				  pm8150b_usb_update_irq, true);
-	if (ret)
-		return ret;
 	ret = pm8150b_request_irq(pdev, "usbin-plugin",
 				  pm8150b_usb_update_irq, true);
 	if (ret)
@@ -5057,7 +5091,7 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = pm8150b_request_irq(pdev, "batt-temp-delta",
-				  pm8150b_batt_temp_irq, true);
+				  pm8150b_batt_temp_irq, false);
 	if (ret)
 		return ret;
 	if (chip->alphaplus) {
@@ -5141,6 +5175,7 @@ static int pm8150b_prepare(struct device *dev)
 	struct pm8150b_charger *chip = dev_get_drvdata(dev);
 
 	mutex_lock(&chip->usb_lock);
+	chip->policy_pending = false;
 	chip->suspended = true;
 	mutex_unlock(&chip->usb_lock);
 	cancel_work_sync(&chip->fg_esr_work);
@@ -5154,17 +5189,23 @@ static int pm8150b_prepare(struct device *dev)
 static void pm8150b_complete(struct device *dev)
 {
 	struct pm8150b_charger *chip = dev_get_drvdata(dev);
+	bool run_policy = false;
 
 	mutex_lock(&chip->usb_lock);
 	chip->suspended = false;
 	if (!chip->shutting_down) {
 		if (chip->fg_esr_fast && ktime_get_boottime() >= chip->fg_esr_deadline)
 			schedule_work(&chip->fg_esr_work);
-		mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+		if (chip->input_present || chip->wireless_present ||
+		    chip->policy_pending || READ_ONCE(chip->termination_pending)) {
+			chip->policy_pending = false;
+			mod_delayed_work(system_dfl_wq, &chip->policy_work, 0);
+			run_policy = true;
+		}
 	}
 	mutex_unlock(&chip->usb_lock);
-	/* All consumers have resumed; include their cached limit requests. */
-	flush_delayed_work(&chip->policy_work);
+	if (run_policy)
+		flush_delayed_work(&chip->policy_work);
 }
 
 static const struct dev_pm_ops pm8150b_pm_ops = {
