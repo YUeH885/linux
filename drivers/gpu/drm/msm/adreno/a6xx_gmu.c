@@ -1380,6 +1380,11 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Set the GPU to the current freq */
 	a6xx_gmu_set_initial_freq(gpu, gmu);
 
+	if (gmu->gpu_irq_disabled) {
+		gmu->gpu_irq_disabled = false;
+		enable_irq(gpu->irq);
+	}
+
 	return 0;
 
 disable_irq:
@@ -1499,6 +1504,15 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
 		a6xx_gmu_force_off(gmu);
 	else
 		a6xx_gmu_shutdown(gmu);
+
+	/*
+	 * Quiesce the GPU IRQ before cutting GMU clocks and CX GDSC so a late
+	 * interrupt cannot touch unclocked GMU/GPU MMIO in a6xx_irq().
+	 */
+	if (!gmu->gpu_irq_disabled) {
+		disable_irq(gpu->irq);
+		gmu->gpu_irq_disabled = true;
+	}
 
 	/* Remove the bus vote */
 	dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
