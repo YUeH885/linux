@@ -30,6 +30,10 @@ static const struct property_entry dwc3_qcom_retention_props[] = {
 	{ }
 };
 
+static const struct software_node dwc3_qcom_retention_swnode = {
+	.properties = dwc3_qcom_retention_props,
+};
+
 /* USB QSCRATCH Hardware registers */
 #define QSCRATCH_HS_PHY_CTRL			0x10
 #define UTMI_OTG_VBUS_VALID			BIT(20)
@@ -586,8 +590,10 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 
 		clk = of_clk_get(np, i);
 		if (IS_ERR(clk)) {
-			while (--i >= 0)
+			while (--i >= 0) {
+				clk_disable_unprepare(qcom->clks[i]);
 				clk_put(qcom->clks[i]);
+			}
 			return PTR_ERR(clk);
 		}
 
@@ -702,8 +708,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		dwc3_qcom_select_utmi_clk(qcom);
 
 	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-dwc3")) {
-		ret = device_create_managed_software_node(dev,
-						dwc3_qcom_retention_props, NULL);
+		ret = device_add_software_node(dev, &dwc3_qcom_retention_swnode);
 		if (ret)
 			goto clk_disable;
 	}
@@ -711,7 +716,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
-		goto clk_disable;
+		goto remove_swnode;
 	}
 
 	ret = dwc3_qcom_icc_init(dev, &qcom->icc,
@@ -746,6 +751,9 @@ interconnect_exit:
 depopulate:
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
+remove_swnode:
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-dwc3"))
+		device_remove_software_node(dev);
 clk_disable:
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -763,8 +771,13 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int i;
 
+	pm_runtime_get_sync(dev);
+
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
+
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-dwc3"))
+		device_remove_software_node(dev);
 
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -777,6 +790,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 
 	pm_runtime_allow(dev);
 	pm_runtime_disable(dev);
+	pm_runtime_put_noidle(dev);
 }
 
 static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
