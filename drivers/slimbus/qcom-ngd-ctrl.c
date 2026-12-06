@@ -892,6 +892,8 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	mutex_lock(&ctrl->tx_lock);
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret) {
+		if (usr_msg)
+			slim_free_txn_tid(sctrl, txn);
 		mutex_unlock(&ctrl->tx_lock);
 		return ret;
 	}
@@ -905,6 +907,8 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		if (tx_desc->comp == &tx_sent)
 			tx_desc->comp = NULL;
 		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+		if (usr_msg)
+			slim_free_txn_tid(sctrl, txn);
 		mutex_unlock(&ctrl->tx_lock);
 		return -ETIMEDOUT;
 	}
@@ -914,6 +918,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		if (!time_left) {
 			dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x",
 				txn->mc, txn->mt);
+			slim_free_txn_tid(sctrl, txn);
 			mutex_unlock(&ctrl->tx_lock);
 			return -ETIMEDOUT;
 		}
@@ -947,6 +952,7 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 		ret = -ETIMEDOUT;
 		goto pm_put;
 	}
+	/* slim_msg_response() drops the runtime PM reference on completion. */
 	return 0;
 
 pm_put:
@@ -1778,7 +1784,10 @@ static void qcom_slim_ngd_remove(struct platform_device *pdev)
 
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	qcom_slim_ngd_enable(ctrl, false);
+	if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
+		qcom_slim_ngd_enable(ctrl, false);
+		ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+	}
 	qcom_slim_ngd_exit_dma(ctrl);
 	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
 
