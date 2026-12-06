@@ -3028,6 +3028,8 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 		return;
 
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc = NULL;
+	wcd->mbhc_started = false;
 }
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)

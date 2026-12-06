@@ -499,6 +499,9 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 {
 	struct session_data *session;
 
+	if (!routing_data)
+		return;
+
 	mutex_lock(&routing_data->lock);
 	session = get_session_from_id(routing_data, fedai_id);
 	if (!session)
@@ -1290,24 +1293,37 @@ static const struct snd_soc_component_driver msm_soc_routing_component = {
 static int q6pcm_routing_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct msm_routing_data *data;
+	int ret;
 
-	routing_data = kzalloc_obj(*routing_data);
-	if (!routing_data)
+	data = kzalloc_obj(*data);
+	if (!data)
 		return -ENOMEM;
 
-	routing_data->dev = dev;
+	data->dev = dev;
 
-	mutex_init(&routing_data->lock);
-	dev_set_drvdata(dev, routing_data);
+	mutex_init(&data->lock);
+	dev_set_drvdata(dev, data);
+	routing_data = data;
 
-	return devm_snd_soc_register_component(dev, &msm_soc_routing_component,
-					  NULL, 0);
+	ret = snd_soc_register_component(dev, &msm_soc_routing_component,
+					 NULL, 0);
+	if (ret) {
+		routing_data = NULL;
+		kfree(data);
+	}
+
+	return ret;
 }
 
 static void q6pcm_routing_remove(struct platform_device *pdev)
 {
-	kfree(routing_data);
+	struct msm_routing_data *data = dev_get_drvdata(&pdev->dev);
+
+	/* Unregister component before freeing routing_data to avoid DAPM UAF. */
+	snd_soc_unregister_component(&pdev->dev);
 	routing_data = NULL;
+	kfree(data);
 }
 
 #ifdef CONFIG_OF
