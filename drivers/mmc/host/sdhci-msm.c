@@ -3006,8 +3006,6 @@ static void sdhci_msm_restore_context(struct sdhci_host *host,
 	msm_host_writel(msm_host, INT_MASK, host, offset->core_pwrctl_mask);
 
 	__sdhci_msm_set_clock(host, msm_host->clk_rate);
-	sdhci_writel(host, ctx->int_enable, SDHCI_INT_ENABLE);
-	sdhci_writel(host, ctx->signal_enable, SDHCI_SIGNAL_ENABLE);
 }
 
 static int sdhci_msm_runtime_suspend(struct device *dev)
@@ -3046,6 +3044,9 @@ static int sdhci_msm_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
+	/* Restore OPP voltage/rate before re-enabling the SD card clock. */
+	dev_pm_opp_set_rate(dev, msm_host->clk_rate);
+
 	if (msm_host->mci_removed) {
 		/* CX collapse resets the power IRQ mask along with host state. */
 		context_lost = !msm_host_readl(msm_host, host,
@@ -3053,8 +3054,6 @@ static int sdhci_msm_runtime_resume(struct device *dev)
 		if (context_lost)
 			sdhci_msm_restore_context(host, msm_host);
 	}
-
-	dev_pm_opp_set_rate(dev, msm_host->clk_rate);
 
 	/*
 	 * Whenever core-clock is gated dynamically, it's needed to
@@ -3072,6 +3071,10 @@ static int sdhci_msm_runtime_resume(struct device *dev)
 
 	spin_lock_irqsave(&host->lock, flags);
 	host->runtime_suspended = false;
+	if (context_lost) {
+		sdhci_writel(host, msm_host->context.int_enable, SDHCI_INT_ENABLE);
+		sdhci_writel(host, msm_host->context.signal_enable, SDHCI_SIGNAL_ENABLE);
+	}
 	spin_unlock_irqrestore(&host->lock, flags);
 
 	return 0;
