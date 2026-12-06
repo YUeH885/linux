@@ -464,12 +464,25 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
-	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
+	for_each_set_bit(i, &irq_status, drv->num_tcs) {
+		int j;
+
 		req = get_req_from_tcs(drv, i);
 		if (WARN_ON(!req))
 			goto skip;
 
 		trace_rpmh_tx_done(drv, i, req);
+
+		for (j = 0; j < req->num_cmds; j++) {
+			u32 sts = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], i, j);
+			bool expect_compl = req->wait_for_compl || req->cmds[j].wait;
+
+			if (!(sts & CMD_STATUS_ISSUED) ||
+			    (expect_compl && !(sts & CMD_STATUS_COMPL)))
+				dev_err_ratelimited(drv->dev,
+						    "TCS %d cmd %d addr %#x incomplete (status=%#x)\n",
+						    i, j, req->cmds[j].addr, sts);
+		}
 
 		if (req->is_read) {
 			reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
@@ -556,6 +569,7 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 		      cmd_complete);
 	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
+	read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 }
 
 /**
@@ -581,18 +595,24 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
 				  const struct tcs_request *msg)
 {
-	unsigned long curr_enabled;
-	u32 addr;
 	int j, k;
 	int i = tcs->offset;
 
+	/*
+	 * Inspect tcs->req[] (recorded under drv->lock before releasing it for
+	 * __tcs_buffer_write()) rather than HW registers so two callers cannot
+	 * race into concurrent AMCs targeting the same RPMh address.
+	 */
 	for_each_set_bit_from(i, drv->tcs_in_use, tcs->offset + tcs->num_tcs) {
-		curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
+		const struct tcs_request *inflight = tcs->req[i - tcs->offset];
 
-		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
-			addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
+		if (WARN_ON(!inflight))
+			return -EBUSY;
+
+		for (j = 0; j < inflight->num_cmds; j++) {
 			for (k = 0; k < msg->num_cmds; k++) {
-				if (cmd_db_match_resource_addr(msg->cmds[k].addr, addr))
+				if (cmd_db_match_resource_addr(msg->cmds[k].addr,
+							       inflight->cmds[j].addr))
 					return -EBUSY;
 			}
 		}
@@ -882,6 +902,7 @@ exit:
 
 	writel_relaxed(lo, drv->base + RSC_DRV_CTL_TCS_DATA_LO);
 	writel(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+	readl(drv->base + RSC_DRV_CTL_TCS_DATA_HI);
 	return 0;
 }
 
