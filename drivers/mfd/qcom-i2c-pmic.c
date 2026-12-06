@@ -622,6 +622,15 @@ static int qcom_i2c_pmic_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+	/*
+	 * Populate children before enabling summary_irq so child drivers map
+	 * their peripheral IRQs before any latched hardware status fires.
+	 */
+	ret = devm_of_platform_populate(pmic->dev);
+	if (ret)
+		return dev_err_probe(pmic->dev, ret,
+				     "Failed to populate PMIC children\n");
+
 	ret = devm_request_threaded_irq(pmic->dev, pmic->summary_irq, NULL,
 					qcom_i2c_pmic_irq_thread,
 					IRQF_ONESHOT | IRQF_SHARED,
@@ -642,11 +651,6 @@ static int qcom_i2c_pmic_probe(struct i2c_client *client)
 				       (void *)(unsigned long)pmic->summary_irq);
 	if (ret)
 		return ret;
-
-	ret = devm_of_platform_populate(pmic->dev);
-	if (ret)
-		return dev_err_probe(pmic->dev, ret,
-				     "Failed to populate PMIC children\n");
 
 	return 0;
 }
