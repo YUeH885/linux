@@ -1468,7 +1468,7 @@ static irqreturn_t pm8150b_fg_esr_irq(int irq, void *data)
 	int ret = 0;
 
 	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down && chip->fg_esr_fast) {
+	if (!chip->shutting_down && !chip->suspended && chip->fg_esr_fast) {
 		if (chip->fg_esr_samples < PM8150B_FG_ESR_SAMPLES)
 			ret = pm8150b_fg_calibrate_esr(chip);
 		if (!ret && chip->fg_esr_samples == PM8150B_FG_ESR_SAMPLES)
@@ -4572,6 +4572,10 @@ static irqreturn_t pm8150b_fg_mem_xcp_irq(int irq, void *data)
 	int ret, status_ret;
 
 	mutex_lock(&chip->fg_lock);
+	if (chip->shutting_down || chip->suspended) {
+		mutex_unlock(&chip->fg_lock);
+		return IRQ_HANDLED;
+	}
 	pm_stay_awake(chip->dev);
 
 	status_ret = regmap_read(chip->regmap, PM8150B_FG_MEM_INT_RT_STS, &status);
