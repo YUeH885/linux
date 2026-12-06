@@ -1413,7 +1413,7 @@ static struct qcom_icc_bcm bcm_sn0 = {
 
 static struct qcom_icc_bcm bcm_co0 = {
 	.name = "CO0",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 1,
 	.nodes = { &qns_cdsp_mem_noc },
 };
@@ -1434,7 +1434,7 @@ static struct qcom_icc_bcm bcm_sn1 = {
 
 static struct qcom_icc_bcm bcm_co1 = {
 	.name = "CO1",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 1,
 	.nodes = { &qnm_npu },
 };
