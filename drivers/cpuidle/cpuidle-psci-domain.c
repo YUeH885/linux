@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt) "CPUidle PSCI: " fmt
 
+#include <linux/atomic.h>
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
@@ -28,18 +29,36 @@ struct psci_pd_provider {
 };
 
 static LIST_HEAD(psci_pd_providers);
+static atomic_t psci_cluster_epoch = ATOMIC_INIT(0);
+
+int psci_get_domain_epoch(void)
+{
+	return atomic_read(&psci_cluster_epoch);
+}
 
 static int psci_pd_power_off(struct generic_pm_domain *pd)
 {
 	struct genpd_power_state *state = &pd->states[pd->state_idx];
 	u32 *pd_state;
+	int epoch = 0;
 
 	if (!state->data)
 		return 0;
 
+	if (!list_empty(&pd->parent_links))
+		epoch = atomic_inc_return(&psci_cluster_epoch);
+
 	/* OSI mode is enabled, set the corresponding domain state. */
 	pd_state = state->data;
-	psci_set_domain_state(pd, pd->state_idx, *pd_state);
+	psci_set_domain_state(pd, pd->state_idx, *pd_state, epoch);
+
+	return 0;
+}
+
+static int psci_pd_power_on(struct generic_pm_domain *pd)
+{
+	if (!list_empty(&pd->parent_links))
+		atomic_inc(&psci_cluster_epoch);
 
 	return 0;
 }
@@ -68,6 +87,7 @@ static int psci_pd_init(struct device_node *np, bool use_osi)
 	 */
 	if (use_osi) {
 		pd->power_off = psci_pd_power_off;
+		pd->power_on = psci_pd_power_on;
 		pd->flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 		if (IS_ENABLED(CONFIG_PREEMPT_RT))
 			pd->flags |= GENPD_FLAG_RPM_ALWAYS_ON;
