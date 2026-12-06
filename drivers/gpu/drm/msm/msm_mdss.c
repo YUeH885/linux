@@ -32,6 +32,7 @@ struct msm_mdss {
 	struct device *dev;
 
 	void __iomem *mmio;
+	int irq;
 	struct clk_bulk_data *clocks;
 	size_t num_clocks;
 	bool is_mdp5;
@@ -262,18 +263,19 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	 * Register access requires MDSS_MDP_CLK, which is not enabled by the
 	 * mdss on mdp5 hardware. Skip it for now.
 	 */
-	if (msm_mdss->is_mdp5 || !msm_mdss->mdss_data)
-		return 0;
+	if (!msm_mdss->is_mdp5 && msm_mdss->mdss_data) {
+		hw_rev = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_VERSION);
 
-	hw_rev = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_VERSION);
+		if (hw_rev >= MDSS_HW_VER(6, 0, 0))
+			msm_mdss_6x_setup_ubwc(msm_mdss);
+		else if (hw_rev >= MDSS_HW_VER(5, 0, 0))
+			msm_mdss_5x_setup_ubwc(msm_mdss);
+		else if (hw_rev >= MDSS_HW_VER(4, 0, 0))
+			msm_mdss_4x_setup_ubwc(msm_mdss);
+		/* else UBWC 1.0 or none, no params to program */
+	}
 
-	if (hw_rev >= MDSS_HW_VER(6, 0, 0))
-		msm_mdss_6x_setup_ubwc(msm_mdss);
-	else if (hw_rev >= MDSS_HW_VER(5, 0, 0))
-		msm_mdss_5x_setup_ubwc(msm_mdss);
-	else if (hw_rev >= MDSS_HW_VER(4, 0, 0))
-		msm_mdss_4x_setup_ubwc(msm_mdss);
-	/* else UBWC 1.0 or none, no params to program */
+	enable_irq(msm_mdss->irq);
 
 	return ret;
 }
@@ -281,6 +283,12 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 {
 	int i;
+
+	/*
+	 * Quiesce the chained MDSS IRQ before cutting clocks/GDSC so a stray
+	 * level interrupt cannot read REG_MDSS_HW_INTR_STATUS while unclocked.
+	 */
+	disable_irq(msm_mdss->irq);
 
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
 
@@ -418,8 +426,11 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	if (ret)
 		return ERR_PTR(ret);
 
+	msm_mdss->irq = irq;
 	irq_set_chained_handler_and_data(irq, msm_mdss_irq,
 					 msm_mdss);
+	/* MDSS starts runtime-suspended; enable_irq() runs in msm_mdss_enable(). */
+	disable_irq(irq);
 
 	pm_runtime_enable(&pdev->dev);
 
