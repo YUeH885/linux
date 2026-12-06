@@ -385,7 +385,7 @@
 		};
 
 		wp-thermal {
-			thermal-sensors = <&pm8150b_adc_tm 0>;
+			thermal-sensors = <&pm8150b_adc_tm 2>;
 
 			trips {
 				wp-trip {
@@ -2126,8 +2126,9 @@
 	wakeup-source;
 	status = "okay";
 
-	wp-therm@0 {
-		reg = <0>;
+	/* PM8150B reserves BTM CH_0/CH_1 internally; use CH_2 like downstream adc-tm5. */
+	wp-therm@2 {
+		reg = <2>;
 		io-channels = <&pm8150b_adc ADC5_AMUX_THM1_100K_PU>;
 		qcom,ratiometric;
 		qcom,hw-settle-time-us = <200>;
