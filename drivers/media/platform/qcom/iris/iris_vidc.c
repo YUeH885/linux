@@ -695,6 +695,7 @@ static int iris_check_capture_backing(struct iris_inst *inst, struct v4l2_buffer
 	    !b->m.planes || !b->length)
 		return 0;
 
+	mutex_lock(&inst->ctx_q_lock);
 	mutex_lock(&inst->lock);
 	vb = vb2_get_buffer(q, b->index);
 	if (!vb)
@@ -722,6 +723,7 @@ static int iris_check_capture_backing(struct iris_inst *inst, struct v4l2_buffer
 	}
 unlock:
 	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
 	return ret;
 }
 
@@ -751,16 +753,19 @@ static int iris_dec_remove_bufs(struct file *file, void *fh, struct v4l2_remove_
 	if (b->count > q->max_num_buffers || b->index > q->max_num_buffers - b->count)
 		return -EINVAL;
 
+	mutex_lock(&inst->ctx_q_lock);
 	mutex_lock(&inst->lock);
 	for (i = b->index; i < b->index + b->count; i++) {
 		struct vb2_buffer *vb = vb2_get_buffer(q, i);
 
 		if (vb && to_iris_buffer(to_vb2_v4l2_buffer(vb))->attr & BUF_ATTR_READ_ONLY) {
 			mutex_unlock(&inst->lock);
+			mutex_unlock(&inst->ctx_q_lock);
 			return -EBUSY;
 		}
 	}
 	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
 
 	return v4l2_m2m_ioctl_remove_bufs(file, fh, b);
 }

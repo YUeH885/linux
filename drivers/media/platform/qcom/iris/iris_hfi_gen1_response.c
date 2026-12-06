@@ -9,6 +9,7 @@
 
 #include "iris_hfi_gen1.h"
 #include "iris_hfi_gen1_defines.h"
+#include "iris_vpu_common.h"
 #include "iris_instance.h"
 #include "iris_vdec.h"
 #include "iris_vpu_buffer.h"
@@ -327,10 +328,9 @@ iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
 		dev_err(core->dev, "firmware failure: %.*s\n",
 			SFR_SIZE - (u32)sizeof(u32), (char *)core->sfr_vaddr + sizeof(u32));
 
+	mutex_lock(&core->lock);
 	core->state = IRIS_CORE_ERROR;
 	complete(&core->core_init_done);
-
-	mutex_lock(&core->lock);
 	list_for_each_entry(instance, &core->instances, list) {
 		iris_inst_change_state(instance, IRIS_INST_ERROR);
 		iris_vb2_queue_error(instance);
@@ -987,6 +987,16 @@ static void iris_hfi_gen1_flush_debug_queue(struct iris_core *core, u8 *packet)
 
 void iris_hfi_gen1_response_handler(struct iris_core *core)
 {
+	if (iris_vpu_watchdog(core, core->intr_status)) {
+		struct hfi_msg_event_notify_pkt pkt = {
+			.event_id = HFI_EVENT_SYS_ERROR,
+		};
+
+		dev_err(core->dev, "cpu watchdog error received\n");
+		iris_hfi_gen1_sys_event_notify(core, &pkt);
+		return;
+	}
+
 	memset(core->response_packet, 0, sizeof(struct hfi_pkt_hdr));
 	while (!iris_hfi_queue_msg_read(core, core->response_packet)) {
 		iris_hfi_gen1_handle_response(core, core->response_packet);

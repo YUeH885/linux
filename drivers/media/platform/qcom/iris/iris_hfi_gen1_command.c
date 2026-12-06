@@ -421,8 +421,6 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
 						 VB2_BUF_STATE_ERROR);
 		}
-		if (!ret && inst_hfi_gen1->primary_output)
-			iris_hfi_gen1_clear_capture_refs(inst);
 	} else {
 		if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			reinit_completion(&inst->completion);
@@ -446,6 +444,10 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 		iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
 					 VB2_BUF_STATE_ERROR);
 	}
+
+	if (inst_hfi_gen1->primary_output &&
+	    (V4L2_TYPE_IS_CAPTURE(plane) || flush_type == HFI_FLUSH_ALL))
+		iris_hfi_gen1_clear_capture_refs(inst);
 
 	if (V4L2_TYPE_IS_OUTPUT(plane) || flush_type == HFI_FLUSH_ALL) {
 		iris_hfi_gen1_free_initial_hdr(inst);
