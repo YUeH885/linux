@@ -2354,12 +2354,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	}
 
 	ret = dsi_host_leave_idle(msm_host);
-	if (ret) {
-		dsi_op_mode_config(msm_host,
-			!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
-		dsi_write(msm_host, REG_DSI_INTR_CTRL, 0);
+	if (ret)
 		goto unlock;
-	}
 
 	/* TODO: make sure dsi_cmd_mdp is idle.
 	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
@@ -2683,12 +2679,8 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	msm_host->idle_requested = false;
 	msm_host->enabled = false;
 	ret = dsi_host_leave_idle(msm_host);
-	if (ret) {
-		dsi_op_mode_config(msm_host,
-			!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
-		dsi_write(msm_host, REG_DSI_INTR_CTRL, 0);
+	if (ret)
 		goto unlock;
-	}
 
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
