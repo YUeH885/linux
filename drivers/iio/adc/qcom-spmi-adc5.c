@@ -236,7 +236,8 @@ static int adc5_configure(struct adc5_chip *adc,
 			struct adc5_channel_prop *prop)
 {
 	int ret;
-	u8 buf[6];
+	u8 buf[5];
+	u8 conv_req = ADC5_USR_CONV_REQ_REQ;
 
 	/* Read registers 0x42 through 0x46 */
 	ret = adc5_read(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
@@ -260,13 +261,35 @@ static int adc5_configure(struct adc5_chip *adc,
 	/* Select ADC enable */
 	buf[4] |= ADC5_USR_EN_CTL1_ADC_EN;
 
-	/* Select CONV request */
-	buf[5] |= ADC5_USR_CONV_REQ_REQ;
-
 	if (!adc->poll_eoc)
 		reinit_completion(&adc->complete);
 
-	return adc5_write(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
+	/*
+	 * Program 0x42..0x47 in discrete single-byte writes matching
+	 * downstream qcom-spmi-adc5 so PMICs sharing the ADC5 arbiter with
+	 * PBS (such as PM8150B) latch each field before CONV_REQ.
+	 */
+	ret = adc5_write(adc, ADC5_USR_DIG_PARAM, &buf[0], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_FAST_AVG_CTL, &buf[1], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_CH_SEL_CTL, &buf[2], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_DELAY_CTL, &buf[3], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_EN_CTL1, &buf[4], 1);
+	if (ret)
+		return ret;
+
+	return adc5_write(adc, ADC5_USR_CONV_REQ, &conv_req, 1);
 }
 
 static int adc7_configure(struct adc5_chip *adc,
