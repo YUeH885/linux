@@ -2125,7 +2125,24 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 	 */
 	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
 
+	/*
+	 * TZ may access the shared crypto engine during TA load and execution,
+	 * which can otherwise be unvoted once qcrypto suspends and icc_sync_state runs.
+	 */
+	status = qcom_scm_clk_enable();
+	if (status)
+		return status;
+
+	status = qcom_scm_bw_enable();
+	if (status) {
+		qcom_scm_clk_disable();
+		return status;
+	}
+
 	status = qcom_scm_call(__scm->dev, desc, &scm_res);
+
+	qcom_scm_bw_disable();
+	qcom_scm_clk_disable();
 
 	res->result = scm_res.result[0];
 	res->resp_type = scm_res.result[1];
