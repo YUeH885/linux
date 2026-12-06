@@ -107,6 +107,8 @@ static int qcom_wdt_set_timeout(struct watchdog_device *wdd,
 				unsigned int timeout)
 {
 	wdd->timeout = timeout;
+	if (wdd->pretimeout >= timeout)
+		wdd->pretimeout = timeout ? timeout - 1 : 0;
 	return qcom_wdt_start(wdd);
 }
 
@@ -338,6 +340,13 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	 */
 	wdt->wdd.timeout = min(wdt->wdd.max_timeout, 30U);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
+
+	/*
+	 * Leave enough headroom between bark and hardware bite for panic()
+	 * (including smp_send_stop() and synchronous pstore_blk UFS flush).
+	 */
+	if (wdt->wdd.info == &qcom_wdt_pt_info)
+		wdt->wdd.pretimeout = min(10U, wdt->wdd.timeout / 2);
 
 	/*
 	 * If WDT is already running, call WDT start which
