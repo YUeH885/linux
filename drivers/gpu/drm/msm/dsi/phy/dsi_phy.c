@@ -689,12 +689,27 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(phy->ahb_clk),
 				     "Unable to get iface clk\n");
 
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return ret;
-
+	/*
+	 * Register PLL clocks before enabling runtime PM on this device so CCF
+	 * does not acquire prepare_lock and then wait on dsi_phy runtime PM
+	 * callbacks that themselves prepare/unprepare phy->ahb_clk.
+	 */
 	if (phy->cfg->ops.pll_init) {
+		if (dev->parent) {
+			ret = pm_runtime_resume_and_get(dev->parent);
+			if (ret < 0)
+				return ret;
+		}
+		ret = clk_prepare_enable(phy->ahb_clk);
+		if (ret) {
+			if (dev->parent)
+				pm_runtime_put_sync(dev->parent);
+			return ret;
+		}
 		ret = phy->cfg->ops.pll_init(phy);
+		clk_disable_unprepare(phy->ahb_clk);
+		if (dev->parent)
+			pm_runtime_put_sync(dev->parent);
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "PLL init failed; need separate clk driver\n");
@@ -705,6 +720,10 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to register clk provider\n");
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -805,7 +824,7 @@ pll_restor_fail:
 phy_en_fail:
 	regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
 reg_en_fail:
-	pm_runtime_put(dev);
+	pm_runtime_put_sync(dev);
 res_en_fail:
 	return ret;
 }
@@ -818,7 +837,7 @@ void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
 	phy->cfg->ops.disable(phy);
 
 	regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
-	pm_runtime_put(&phy->pdev->dev);
+	pm_runtime_put_sync(&phy->pdev->dev);
 }
 
 int msm_dsi_phy_set_ulps(struct msm_dsi_phy *phy, bool enable)

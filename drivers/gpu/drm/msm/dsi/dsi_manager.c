@@ -139,9 +139,12 @@ static void dsi_mgr_phy_disable(int id)
 		if (!mdsi->phy_enabled && !sdsi->phy_enabled) {
 			msm_dsi_phy_disable(sdsi->phy);
 			msm_dsi_phy_disable(mdsi->phy);
+			msm_dsi_host_disable_supplies(sdsi->host);
+			msm_dsi_host_disable_supplies(mdsi->host);
 		}
 	} else {
 		msm_dsi_phy_disable(msm_dsi->phy);
+		msm_dsi_host_disable_supplies(msm_dsi->host);
 	}
 }
 

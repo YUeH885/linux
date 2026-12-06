@@ -8,7 +8,6 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
-#include <linux/pm_runtime.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -571,6 +570,10 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	rc = dsi_pll_7nm_lock_status(pll_7nm);
 	if (rc) {
 		pr_err("PLL(%d) lock failed\n", pll_7nm->phy->id);
+		writel(0, pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+		dsi_pll_disable_pll_bias(pll_7nm);
+		if (pll_7nm->slave)
+			dsi_pll_disable_pll_bias(pll_7nm->slave);
 		goto error;
 	}
 
@@ -721,10 +724,12 @@ static int dsi_7nm_pll_restore_state(struct msm_dsi_phy *phy)
 	u32 val;
 	int ret;
 
+	dsi_pll_enable_pll_bias(pll_7nm);
 	val = readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
 	val &= ~0x3;
 	val |= cached->pll_out_div;
 	writel(val, pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
+	dsi_pll_disable_pll_bias(pll_7nm);
 
 	dsi_pll_cmn_clk_cfg0_write(pll_7nm,
 				   DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_3_0(cached->bit_clk_div) |
@@ -950,10 +955,6 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 
 	phy->vco_hw = &pll_7nm->clk_hw;
 
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret < 0)
-		return ret;
-
 	/* TODO: Remove this when we have proper display handover support */
 	msm_dsi_phy_pll_save_state(phy);
 	/*
@@ -962,8 +963,6 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	 */
 	if (!dsi_pll_7nm_vco_recalc_rate(&pll_7nm->clk_hw, VCO_REF_CLK_RATE))
 		pll_7nm->vco_current_rate = pll_7nm->phy->cfg->min_pll_rate;
-
-	pm_runtime_put_sync(&pdev->dev);
 
 	return 0;
 }
@@ -1300,7 +1299,12 @@ static int dsi_7nm_phy_set_ulps(struct msm_dsi_phy *phy, bool enable)
 		dsi_phy_hw_v4_0_config_lpcdrx(phy, false);
 
 		status = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);
-		return status & lanes ? -EIO : 0;
+		if (status & lanes) {
+			writel(0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL1);
+			dsi_phy_hw_v4_0_config_lpcdrx(phy, true);
+			return -EIO;
+		}
+		return 0;
 	}
 
 	status = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);

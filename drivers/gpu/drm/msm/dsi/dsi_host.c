@@ -188,6 +188,7 @@ struct msm_dsi_host {
 
 	bool registered;
 	bool power_on;
+	bool supplies_enabled;
 	bool enabled;
 	/* Protected by dev_mutex, including the complete DCS transfer. */
 	bool idle_requested;
@@ -851,6 +852,8 @@ dsi_get_cmd_fmt(const enum mipi_dsi_pixel_format mipi_fmt)
 
 static void dsi_ctrl_disable(struct msm_dsi_host *msm_host)
 {
+	/* Mask hardware DSI interrupts before tearing down clocks and PHY. */
+	dsi_write(msm_host, REG_DSI_INTR_CTRL, 0);
 	dsi_write(msm_host, REG_DSI_CTRL, 0);
 }
 
@@ -2311,8 +2314,10 @@ static int dsi_host_enter_idle(struct msm_dsi_host *msm_host)
 	cfg_hnd->ops->link_clk_disable(msm_host);
 	msm_host->link_idle = true;
 	ret = dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
-	dev_dbg(&msm_host->pdev->dev, "DSI link entered idle ULPS, OPP release: %d\n", ret);
-	return ret;
+	if (ret)
+		dev_warn(&msm_host->pdev->dev, "DSI idle OPP release failed: %d\n", ret);
+	dev_dbg(&msm_host->pdev->dev, "DSI link entered idle ULPS\n");
+	return 0;
 }
 
 int msm_dsi_host_set_idle(struct mipi_dsi_host *host, bool idle)
@@ -2349,8 +2354,12 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	}
 
 	ret = dsi_host_leave_idle(msm_host);
-	if (ret)
+	if (ret) {
+		dsi_op_mode_config(msm_host,
+			!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
+		dsi_write(msm_host, REG_DSI_INTR_CTRL, 0);
 		goto unlock;
+	}
 
 	/* TODO: make sure dsi_cmd_mdp is idle.
 	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
@@ -2415,13 +2424,13 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	/* TODO: unvote for bus bandwidth */
 
 	cfg_hnd->ops->link_clk_disable(msm_host);
-	pm_runtime_put(&msm_host->pdev->dev);
 	if (msm_host->idle_requested) {
 		ret = dsi_host_enter_idle(msm_host);
 		if (ret)
 			dev_err_ratelimited(&msm_host->pdev->dev,
 					    "Failed to restore idle ULPS: %d\n", ret);
 	}
+	pm_runtime_put(&msm_host->pdev->dev);
 	mutex_unlock(&msm_host->dev_mutex);
 }
 
@@ -2597,12 +2606,17 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	DBG("");
+	if (pm_runtime_resume_and_get(&msm_host->pdev->dev) < 0)
+		return;
+
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
 	/* Make sure fully reset */
 	wmb();
 	udelay(1000);
 	dsi_write(msm_host, REG_DSI_PHY_RESET, 0);
 	udelay(100);
+
+	pm_runtime_put_sync(&msm_host->pdev->dev);
 }
 
 int msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
@@ -2644,6 +2658,7 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	disable_irq(msm_host->irq);
+	cancel_work_sync(&msm_host->err_work);
 }
 
 int msm_dsi_host_enable(struct mipi_dsi_host *host)
@@ -2668,8 +2683,12 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	msm_host->idle_requested = false;
 	msm_host->enabled = false;
 	ret = dsi_host_leave_idle(msm_host);
-	if (ret)
+	if (ret) {
+		dsi_op_mode_config(msm_host,
+			!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
+		dsi_write(msm_host, REG_DSI_INTR_CTRL, 0);
 		goto unlock;
+	}
 
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
@@ -2752,6 +2771,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	msm_host->phy = phy;
 	msm_host->idle_requested = false;
 	msm_host->link_idle = false;
+	msm_host->supplies_enabled = true;
 	msm_host->power_on = true;
 	mutex_unlock(&msm_host->dev_mutex);
 
@@ -2793,12 +2813,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	/* DCS transfers release clock references, not the active display vote. */
 	if (cfg_hnd->major == MSM_DSI_VER_MAJOR_6G)
 		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
-	pm_runtime_put(&msm_host->pdev->dev);
-
-	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
-			       msm_host->supplies);
-
-	msm_dsi_sfpb_config(msm_host, false);
+	pm_runtime_put_sync(&msm_host->pdev->dev);
 
 	DBG("-");
 
@@ -2809,6 +2824,26 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
 	return 0;
+}
+
+void msm_dsi_host_disable_supplies(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	/*
+	 * Disable host analog supplies (vdda/refgen) only after the DSI PHY
+	 * has finished its register teardown.
+	 */
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->supplies_enabled)
+		goto unlock;
+
+	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
+			       msm_host->supplies);
+	msm_dsi_sfpb_config(msm_host, false);
+	msm_host->supplies_enabled = false;
+unlock:
+	mutex_unlock(&msm_host->dev_mutex);
 }
 
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
