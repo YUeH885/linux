@@ -45,6 +45,7 @@
 #define ADC_TM5_NUM_BTM				0x0f
 
 #define ADC_TM5_ADC_DIG_PARAM			0x42
+#define ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK		GENMASK(3, 2)
 
 #define ADC_TM5_FAST_AVG_CTL			(ADC_TM5_ADC_DIG_PARAM + 1)
 #define ADC_TM5_FAST_AVG_EN				BIT(7)
@@ -723,7 +724,7 @@ static int adc_tm5_register_tzd(struct adc_tm5_chip *adc_tm)
 static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 {
 	unsigned int i;
-	u8 buf[2];
+	u8 dig_param, fast_avg;
 	int ret;
 
 	for (i = 0; i < chip->nchannels; i++) {
@@ -733,21 +734,29 @@ static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 		}
 	}
 
-	buf[0] = chip->decimation;
-	buf[1] = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
-
 	mutex_init(&chip->adc_mutex_lock);
 
-	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, buf, sizeof(buf));
+	ret = adc_tm5_read(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
 	if (ret)
-		dev_err(chip->dev, "block write failed: %d\n", ret);
+		return ret;
+
+	dig_param &= ~ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK;
+	dig_param |= FIELD_PREP(ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK,
+				chip->decimation);
+	fast_avg = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
+
+	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_FAST_AVG_CTL, &fast_avg, 1);
+	if (ret)
+		dev_err(chip->dev, "global param write failed: %d\n", ret);
 
 	return ret;
 }
 
 static int adc_tm5_init(struct adc_tm5_chip *chip)
 {
-	u8 buf[4], channels_available;
+	u8 dig_param, fast_avg, timer1, timer23, channels_available;
 	int ret;
 	unsigned int i;
 
@@ -767,15 +776,31 @@ static int adc_tm5_init(struct adc_tm5_chip *chip)
 		}
 	}
 
-	buf[0] = chip->decimation;
-	buf[1] = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
-	buf[2] = ADC_TM5_TIMER1;
-	buf[3] = FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL2_MASK, ADC_TM5_TIMER2) |
-		 FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL3_MASK, ADC_TM5_TIMER3);
+	ret = adc_tm5_read(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
+	if (ret)
+		return ret;
 
-	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, buf, sizeof(buf));
+	/*
+	 * Program global BTM parameters discretely with DEC_RATIO_SEL in
+	 * bits[3:2] so shared PBS channels (e.g. PM8150B CH_0/CH_1) stay valid.
+	 */
+	dig_param &= ~ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK;
+	dig_param |= FIELD_PREP(ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK,
+				chip->decimation);
+	fast_avg = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
+	timer1 = ADC_TM5_TIMER1;
+	timer23 = FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL2_MASK, ADC_TM5_TIMER2) |
+		  FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL3_MASK, ADC_TM5_TIMER3);
+
+	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_FAST_AVG_CTL, &fast_avg, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_MEAS_INTERVAL_CTL, &timer1, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_MEAS_INTERVAL_CTL2, &timer23, 1);
 	if (ret) {
-		dev_err(chip->dev, "block write failed: %d\n", ret);
+		dev_err(chip->dev, "global param write failed: %d\n", ret);
 		return ret;
 	}
 
