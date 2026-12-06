@@ -379,12 +379,16 @@ static int adc_tm5_disable_channel(struct adc_tm5_channel *channel)
 {
 	struct adc_tm5_chip *chip = channel->chip;
 	unsigned int reg = ADC_TM5_M_EN(channel->channel);
+	int ret;
 
-	return adc_tm5_reg_update(chip, reg,
-				  ADC_TM5_M_MEAS_EN |
-				  ADC_TM5_M_HIGH_THR_INT_EN |
-				  ADC_TM5_M_LOW_THR_INT_EN,
-				  0);
+	mutex_lock(&chip->adc_mutex_lock);
+	ret = adc_tm5_reg_update(chip, reg,
+				 ADC_TM5_M_MEAS_EN |
+				 ADC_TM5_M_HIGH_THR_INT_EN |
+				 ADC_TM5_M_LOW_THR_INT_EN,
+				 0);
+	mutex_unlock(&chip->adc_mutex_lock);
+	return ret;
 }
 
 #define ADC_TM_GEN2_POLL_DELAY_MIN_US		100
@@ -511,13 +515,16 @@ static int adc_tm5_configure(struct adc_tm5_channel *channel, int low, int high)
 {
 	struct adc_tm5_chip *chip = channel->chip;
 	u8 buf[8];
-	u16 reg = ADC_TM5_M_ADC_CH_SEL_CTL(channel->channel);
+	unsigned int ch = channel->channel;
+	u16 reg = ADC_TM5_M_ADC_CH_SEL_CTL(ch);
 	int ret;
+
+	mutex_lock(&chip->adc_mutex_lock);
 
 	ret = adc_tm5_read(chip, reg, buf, sizeof(buf));
 	if (ret) {
-		dev_err(chip->dev, "channel %d params read failed: %d\n", channel->channel, ret);
-		return ret;
+		dev_err(chip->dev, "channel %d params read failed: %d\n", ch, ret);
+		goto out_unlock;
 	}
 
 	buf[0] = channel->adc_channel;
@@ -554,13 +561,32 @@ static int adc_tm5_configure(struct adc_tm5_channel *channel, int low, int high)
 
 	buf[7] |= ADC_TM5_M_MEAS_EN;
 
-	ret = adc_tm5_write(chip, reg, buf, sizeof(buf));
+	/*
+	 * Program channel select, thresholds, interval, control, and enable in
+	 * discrete writes matching downstream adc-tm5 so subtypes such as
+	 * PM8150B (0x2c) latch every field reliably before arming interrupts.
+	 */
+	ret = adc_tm5_write(chip, ADC_TM5_M_ADC_CH_SEL_CTL(ch), &buf[0], 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_LOW_THR0(ch), &buf[1], 2);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_HIGH_THR0(ch), &buf[3], 2);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_MEAS_INTERVAL_CTL(ch), &buf[5], 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_CTL(ch), &buf[6], 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_EN(ch), &buf[7], 1);
 	if (ret) {
-		dev_err(chip->dev, "channel %d params write failed: %d\n", channel->channel, ret);
-		return ret;
+		dev_err(chip->dev, "channel %d params write failed: %d\n", ch, ret);
+		goto out_unlock;
 	}
 
-	return adc_tm5_enable(chip);
+	ret = adc_tm5_enable(chip);
+
+out_unlock:
+	mutex_unlock(&chip->adc_mutex_lock);
+	return ret;
 }
 
 static int adc_tm5_gen2_configure(struct adc_tm5_channel *channel, int low, int high)
@@ -710,6 +736,8 @@ static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 	buf[0] = chip->decimation;
 	buf[1] = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
 
+	mutex_init(&chip->adc_mutex_lock);
+
 	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, buf, sizeof(buf));
 	if (ret)
 		dev_err(chip->dev, "block write failed: %d\n", ret);
@@ -722,6 +750,8 @@ static int adc_tm5_init(struct adc_tm5_chip *chip)
 	u8 buf[4], channels_available;
 	int ret;
 	unsigned int i;
+
+	mutex_init(&chip->adc_mutex_lock);
 
 	ret = adc_tm5_read(chip, ADC_TM5_NUM_BTM,
 			   &channels_available, sizeof(channels_available));
