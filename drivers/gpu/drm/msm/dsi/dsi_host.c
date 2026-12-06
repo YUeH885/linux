@@ -2326,8 +2326,9 @@ int msm_dsi_host_set_idle(struct mipi_dsi_host *host, bool idle)
 	if (msm_host->cfg_hnd->major != MSM_DSI_VER_MAJOR_6G)
 		goto unlock;
 
-	msm_host->idle_requested = idle;
 	ret = idle ? dsi_host_enter_idle(msm_host) : dsi_host_leave_idle(msm_host);
+	if (!ret)
+		msm_host->idle_requested = idle;
 unlock:
 	mutex_unlock(&msm_host->dev_mutex);
 	return ret;

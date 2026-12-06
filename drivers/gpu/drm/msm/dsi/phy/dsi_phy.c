@@ -684,14 +684,14 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, phy);
 
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return ret;
-
 	phy->ahb_clk = devm_clk_get(dev, "iface");
 	if (IS_ERR(phy->ahb_clk))
 		return dev_err_probe(dev, PTR_ERR(phy->ahb_clk),
 				     "Unable to get iface clk\n");
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	if (phy->cfg->ops.pll_init) {
 		ret = phy->cfg->ops.pll_init(phy);
@@ -870,6 +870,9 @@ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 
 void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy)
 {
+	if (pm_runtime_resume_and_get(&phy->pdev->dev) < 0)
+		return;
+
 	msm_disp_snapshot_add_block(disp_state,
 			phy->base_size, phy->base,
 			"dsi%d_phy", phy->id);
@@ -889,4 +892,6 @@ void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy 
 		msm_disp_snapshot_add_block(disp_state,
 			phy->reg_size, phy->reg_base,
 			"dsi%d_reg", phy->id);
+
+	pm_runtime_put_sync(&phy->pdev->dev);
 }

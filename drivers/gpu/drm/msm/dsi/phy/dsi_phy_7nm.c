@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
+#include <linux/pm_runtime.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -949,6 +950,10 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 
 	phy->vco_hw = &pll_7nm->clk_hw;
 
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret < 0)
+		return ret;
+
 	/* TODO: Remove this when we have proper display handover support */
 	msm_dsi_phy_pll_save_state(phy);
 	/*
@@ -957,6 +962,8 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	 */
 	if (!dsi_pll_7nm_vco_recalc_rate(&pll_7nm->clk_hw, VCO_REF_CLK_RATE))
 		pll_7nm->vco_current_rate = pll_7nm->phy->cfg->min_pll_rate;
+
+	pm_runtime_put_sync(&pdev->dev);
 
 	return 0;
 }
