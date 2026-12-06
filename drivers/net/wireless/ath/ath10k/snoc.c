@@ -1095,6 +1095,8 @@ static void ath10k_snoc_hif_power_down(struct ath10k *ar)
 	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot hif power down\n");
 
 	ath10k_snoc_wlan_disable(ar);
+	/* Ensure CE IRQs are disabled before cutting clocks/rails during crash recovery. */
+	ath10k_snoc_irq_disable(ar);
 	ath10k_ce_free_rri(ar);
 	ath10k_hw_power_off(ar);
 }
