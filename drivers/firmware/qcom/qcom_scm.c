@@ -28,6 +28,7 @@
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/reset-controller.h>
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
@@ -3286,6 +3287,31 @@ static const struct kernel_param_ops minidump_dest_param_ops = {
 module_param_cb(minidump_dest, &minidump_dest_param_ops, NULL, 0644);
 MODULE_PARM_DESC(minidump_dest, "Minidump SRAM destination: usb (default) or storage");
 
+static int qcom_scm_warm_restart(struct sys_off_data *data)
+{
+	struct qcom_scm *scm = data->cb_data;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_PWR,
+		.cmd = QCOM_SCM_PWR_DEASSERT_PS_HOLD,
+		.args[0] = 0,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+
+	if (data->mode != REBOOT_WARM)
+		return NOTIFY_DONE;
+
+	/*
+	 * Bypass PSCI SYSTEM_RESET, which overwrites PMIC PON_PS_HOLD_RST_CTL
+	 * with HARD_RESET on firmware lacking PSCI SYSTEM_RESET2. Ensure all
+	 * non-cacheable writes (e.g. ramoops) reach DRAM before dropping PS_HOLD.
+	 */
+	mb();
+	qcom_scm_call_atomic(scm->dev, &desc, NULL);
+
+	return NOTIFY_DONE;
+}
+
 static int qcom_scm_probe(struct platform_device *pdev)
 {
 	struct qcom_tzmem_pool_config pool_config;
@@ -3436,6 +3462,22 @@ static int qcom_scm_probe(struct platform_device *pdev)
 
 	/* Initialize the Gunyah watchdog platform device. */
 	qcom_scm_gunyah_wdt_init(scm);
+
+	if (__qcom_scm_is_call_available(scm->dev, QCOM_SCM_SVC_PWR,
+					 QCOM_SCM_PWR_DEASSERT_PS_HOLD)) {
+		ret = devm_register_sys_off_handler(scm->dev,
+						    SYS_OFF_MODE_RESTART,
+						    SYS_OFF_PRIO_HIGH,
+						    qcom_scm_warm_restart,
+						    scm);
+		if (ret)
+			dev_warn(scm->dev,
+				 "Failed to register warm restart handler: %d\n",
+				 ret);
+		else
+			dev_info(scm->dev,
+				 "Registered SCM PS_HOLD warm restart handler\n");
+	}
 
 	return 0;
 
