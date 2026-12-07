@@ -1497,6 +1497,15 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
 		return 0;
 
 	/*
+	 * Quiesce the GPU IRQ before halting GMU or cutting GX/CX power so a
+	 * concurrent interrupt cannot access powered-down GPU/GMU MMIO in a6xx_irq().
+	 */
+	if (!gmu->gpu_irq_disabled) {
+		disable_irq(gpu->irq);
+		gmu->gpu_irq_disabled = true;
+	}
+
+	/*
 	 * Force the GMU off if we detected a hang, otherwise try to shut it
 	 * down gracefully
 	 */
@@ -1504,15 +1513,6 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
 		a6xx_gmu_force_off(gmu);
 	else
 		a6xx_gmu_shutdown(gmu);
-
-	/*
-	 * Quiesce the GPU IRQ before cutting GMU clocks and CX GDSC so a late
-	 * interrupt cannot touch unclocked GMU/GPU MMIO in a6xx_irq().
-	 */
-	if (!gmu->gpu_irq_disabled) {
-		disable_irq(gpu->irq);
-		gmu->gpu_irq_disabled = true;
-	}
 
 	/* Remove the bus vote */
 	dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
