@@ -73,6 +73,7 @@
 #define U_USB_FLOAT2					BIT(0)
 
 #define TYPEC_MODE_CFG_REG				0x44
+#define TYPEC_MODE_CFG_MASK				GENMASK(4, 0)
 #define TYPEC_TRY_MODE_MASK				GENMASK(4, 3)
 #define EN_TRY_SNK					BIT(4)
 #define EN_TRY_SRC					BIT(3)
@@ -769,16 +770,17 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
 	 * requires a 50 ms settle delay whenever TYPEC_DISABLE_CMD is used).
 	 */
 	if (misc & CC_ATTACHED) {
-		ret = regmap_write(pmic_typec_port->regmap,
-				   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
-				   TYPEC_DISABLE_CMD);
+		ret = regmap_update_bits(pmic_typec_port->regmap,
+					 pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+					 TYPEC_MODE_CFG_MASK,
+					 TYPEC_DISABLE_CMD);
 		if (ret)
 			goto done;
 	}
 
-	ret = regmap_write(pmic_typec_port->regmap,
-			   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
-			   mode);
+	ret = regmap_update_bits(pmic_typec_port->regmap,
+				 pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+				 TYPEC_MODE_CFG_MASK, mode);
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
 
@@ -817,9 +819,10 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 	if (ret)
 		goto done;
 
-	/* start in TRY_SNK mode */
-	ret = regmap_write(pmic_typec_port->regmap,
-			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, EN_TRY_SNK);
+	/* start in TRY_SNK mode, preserving upper config bits[7:5] like downstream smb5 */
+	ret = regmap_update_bits(pmic_typec_port->regmap,
+				 pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+				 TYPEC_MODE_CFG_MASK, EN_TRY_SNK);
 	if (ret)
 		goto done;
 
