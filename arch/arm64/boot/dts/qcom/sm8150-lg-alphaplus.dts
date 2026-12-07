@@ -78,8 +78,18 @@
 			no-map;
 		};
 
-		ramoops: memory@b0000000 {
-			reg = <0 0xb0000000 0 0x00300000>;
+		ramoops: ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0 0xb0000000 0 0x00100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x40000>;
+			ecc-size = <16>;
+			no-map;
+		};
+
+		ramoops_tail_mem: memory@b0100000 {
+			reg = <0 0xb0100000 0 0x00200000>;
 			no-map;
 		};
 	};
