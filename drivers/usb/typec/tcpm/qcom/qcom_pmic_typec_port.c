@@ -788,12 +788,14 @@ done:
 }
 
 /*
- * Dedicated per-event IRQs (bits 1..7) are masked via INT_EN_SET, while
- * INTERRUPT_EN_CFG_1/2 route internal sub-events (OR_RID). Match downstream
- * qpnp-smb5: keep CFG_1 cleared and keep SRC_BATT_HPWR | WATER_DETECTION
- * enabled (clearing WATER_DETECTION_INT breaks CC toggling on Rd+VBUS).
+ * PMIC_TYPEC_VBUS_IRQ requires VBUS assert/deassert routing in CFG_1 so TCPM
+ * receives hot-plug/unplug VBUS transitions (downstream qpnp-smb5 clears CFG_1
+ * because it tracks VBUS via USBIN_PLUGIN_IRQ instead). In CFG_2, match
+ * downstream qpnp-smb5 by keeping SRC_BATT_HPWR | WATER_DETECTION enabled
+ * (clearing WATER_DETECTION_INT breaks CC toggling on Rd+VBUS).
  */
-#define TYPEC_INTR_EN_CFG_1_MASK	0x00
+#define TYPEC_INTR_EN_CFG_1_MASK \
+	(TYPEC_VBUS_DEASSERT_INT_EN | TYPEC_VBUS_ASSERT_INT_EN)
 #define TYPEC_INTR_EN_CFG_2_MASK \
 	(TYPEC_SRC_BATT_HPWR_INT_EN | TYPEC_WATER_DETECTION_INT_EN)
 
