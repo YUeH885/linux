@@ -717,6 +717,7 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
 	struct device *dev = pmic_typec_port->dev;
 	unsigned int misc;
 	u8 mode = 0;
+	u8 currsrc;
 	unsigned long flags;
 	int ret;
 
@@ -732,6 +733,18 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
 		break;
 	}
 
+	switch (cc) {
+	case TYPEC_CC_RP_1_5:
+		currsrc = TYPEC_SRC_RP_SEL_180UA;
+		break;
+	case TYPEC_CC_RP_3_0:
+		currsrc = TYPEC_SRC_RP_SEL_330UA;
+		break;
+	default:
+		currsrc = TYPEC_SRC_RP_SEL_80UA;
+		break;
+	}
+
 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
 
 	ret = regmap_read(pmic_typec_port->regmap,
@@ -744,12 +757,24 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
 
 	qcom_pmic_set_cc_debounce(pmic_typec_port);
 
-	/* force it to toggle at least once */
 	ret = regmap_write(pmic_typec_port->regmap,
-			   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
-			   TYPEC_DISABLE_CMD);
+			   pmic_typec_port->base + TYPEC_CURRSRC_CFG_REG,
+			   currsrc);
 	if (ret)
 		goto done;
+
+	/*
+	 * Avoid pulsing TYPEC_DISABLE_CMD back-to-back with EN_TRY_SNK on
+	 * normal detach (downstream smb5 writes EN_TRY_SNK directly and
+	 * requires a 50 ms settle delay whenever TYPEC_DISABLE_CMD is used).
+	 */
+	if (misc & CC_ATTACHED) {
+		ret = regmap_write(pmic_typec_port->regmap,
+				   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+				   TYPEC_DISABLE_CMD);
+		if (ret)
+			goto done;
+	}
 
 	ret = regmap_write(pmic_typec_port->regmap,
 			   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
@@ -760,19 +785,15 @@ done:
 	return ret;
 }
 
-#define TYPEC_INTR_EN_CFG_1_MASK		  \
-	(TYPEC_LEGACY_CABLE_INT_EN		| \
-	 TYPEC_NONCOMPLIANT_LEGACY_CABLE_INT_EN	| \
-	 TYPEC_TRYSOURCE_DETECT_INT_EN		| \
-	 TYPEC_TRYSINK_DETECT_INT_EN		| \
-	 TYPEC_CCOUT_DETACH_INT_EN		| \
-	 TYPEC_CCOUT_ATTACH_INT_EN		| \
-	 TYPEC_VBUS_DEASSERT_INT_EN		| \
-	 TYPEC_VBUS_ASSERT_INT_EN)
-
+/*
+ * Dedicated per-event IRQs (bits 1..7) are masked via INT_EN_SET, while
+ * INTERRUPT_EN_CFG_1/2 route internal sub-events (OR_RID). Match downstream
+ * qpnp-smb5: keep CFG_1 cleared and keep SRC_BATT_HPWR | WATER_DETECTION
+ * enabled (clearing WATER_DETECTION_INT breaks CC toggling on Rd+VBUS).
+ */
+#define TYPEC_INTR_EN_CFG_1_MASK	0x00
 #define TYPEC_INTR_EN_CFG_2_MASK \
-	(TYPEC_STATE_MACHINE_CHANGE_INT_EN | TYPEC_VBUS_ERROR_INT_EN | \
-	 TYPEC_DEBOUNCE_DONE_INT_EN)
+	(TYPEC_SRC_BATT_HPWR_INT_EN | TYPEC_WATER_DETECTION_INT_EN)
 
 static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 				      struct tcpm_port *tcpm_port)
