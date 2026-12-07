@@ -384,18 +384,6 @@
 			};
 		};
 
-		wp-thermal {
-			thermal-sensors = <&pm8150b_adc_tm 2>;
-
-			trips {
-				wp-trip {
-					temperature = <125000>;
-					hysteresis = <1000>;
-					type = "passive";
-				};
-			};
-		};
-
 		xo-thermal {
 			thermal-sensors = <&pm8150_adc_tm 0>;
 
@@ -2035,7 +2023,6 @@
 			qcom,auto-recharge-soc = <98>;
 			qcom,fg-batt-therm-freq = <8>;
 			qcom,usb-c-port = <&pm8150b_typec>;
-			qcom,hw-die-temp-mitigation;
 			wakeup-source;
 		};
 	};
@@ -2118,19 +2105,6 @@
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
 		label = "wp_therm";
-	};
-};
-
-&pm8150b_adc_tm {
-	wakeup-source;
-	status = "okay";
-
-	/* PM8150B reserves BTM CH_0/CH_1 internally; use CH_2 like downstream adc-tm5. */
-	wp-therm@2 {
-		reg = <2>;
-		io-channels = <&pm8150b_adc ADC5_AMUX_THM1_100K_PU>;
-		qcom,ratiometric;
-		qcom,hw-settle-time-us = <200>;
 	};
 };
 
