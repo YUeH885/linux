@@ -17,6 +17,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -279,6 +280,8 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_AICL_5V_THRESHOLD	0x1381
 #define PM8150B_AICL_CONT_THRESHOLD	0x1384
 #define PM8150B_POWER_PATH_STATUS	0x110b
+#define PM8150B_DCDC_CMD_OTG		0x1140
+#define PM8150B_OTG_EN			BIT(0)
 #define PM8150B_BATIF_INT_RT_STS	0x1210
 #define PM8150B_BATIF_ADC_CHANNEL_EN	0x1282
 #define PM8150B_APSD_STATUS		0x1307
@@ -287,6 +290,8 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_USBIN_CMD_IL		0x1340
 #define PM8150B_CMD_ICL_OVERRIDE	0x1342
 #define PM8150B_USB_ADAPTER_ALLOW_OVERRIDE	0x1344
+#define PM8150B_USB_CMD_PULLDOWN	0x1345
+#define PM8150B_EN_PULLDOWN_USB_IN	BIT(0)
 #define PM8150B_TYPE_C_CFG		0x1358
 #define PM8150B_BC1P2_START_ON_CC	BIT(7)
 #define PM8150B_USB_ADAPTER_ALLOW_CFG	0x1360
@@ -494,6 +499,8 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FSW_5V			0x0f
 #define PM8150B_FSW_6V_8V		0x0b
 #define PM8150B_FSW_9V			0x08
+#define PM8150B_FSW_REMOVAL		PM8150B_FSW_9V
+#define PM8150B_CXSD_BLOCK_LATENCY_US	100
 #define PM8150B_FG_ALG_ACTIVE_PEEK_CFG	0xac
 #define PM8150B_FG_ALG_ACTIVE		BIT(3)
 #define PM8150B_FG_MEM_GRANT		BIT(3)
@@ -670,6 +677,7 @@ struct pm8150b_charger {
 	bool fg_skip_boot_temp;
 	/* Serialize Gen4 register updates and SRAM DMA arbitration. */
 	struct mutex fg_lock;
+	struct pm_qos_request fg_qos;
 	struct completion fg_mem_attn;
 	int fg_mem_attn_irq;
 	/* Serialize ADC channel selection and reads. */
@@ -766,6 +774,11 @@ static int pm8150b_fg_release(struct pm8150b_charger *chip)
 	return ret ?: ret2;
 }
 
+static void pm8150b_remove_fg_qos(void *data)
+{
+	cpu_latency_qos_remove_request(data);
+}
+
 static int pm8150b_fg_begin_sram_access(struct pm8150b_charger *chip)
 {
 	unsigned int val;
@@ -774,6 +787,8 @@ static int pm8150b_fg_begin_sram_access(struct pm8150b_charger *chip)
 	/* The caller must finish the transaction even after a partial request. */
 	mutex_lock(&chip->fg_lock);
 	pm_stay_awake(chip->dev);
+	/* Prevent cluster CXSD while holding PM8150B FG MEM_ARB / polling grant. */
+	cpu_latency_qos_update_request(&chip->fg_qos, PM8150B_CXSD_BLOCK_LATENCY_US);
 
 	/*
 	 * PM8150B v1.0 cannot grant SRAM access while the fuel gauge algorithm
@@ -816,6 +831,7 @@ static int pm8150b_fg_end_sram_access(struct pm8150b_charger *chip, int ret)
 {
 	int release_ret = pm8150b_fg_release(chip);
 
+	cpu_latency_qos_update_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
 	pm_relax(chip->dev);
 	mutex_unlock(&chip->fg_lock);
 
@@ -1729,6 +1745,9 @@ static int pm8150b_fg_set_smb_measure(struct pm8150b_charger *chip,
 		return 0;
 
 	mutex_lock(&chip->fg_lock);
+	pm_stay_awake(chip->dev);
+	/* Keep CPUs out of cluster CXSD while awaiting the FG mem-attn boundary. */
+	cpu_latency_qos_update_request(&chip->fg_qos, PM8150B_CXSD_BLOCK_LATENCY_US);
 	/* Changing the conversion sequence requires the FG measurement boundary. */
 	reinit_completion(&chip->fg_mem_attn);
 	enable_irq(chip->fg_mem_attn_irq);
@@ -1744,6 +1763,8 @@ static int pm8150b_fg_set_smb_measure(struct pm8150b_charger *chip,
 				 PM8150B_FG_SMB_MEASURE_EN,
 				 enable ? PM8150B_FG_SMB_MEASURE_EN : 0);
 unlock:
+	cpu_latency_qos_update_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
+	pm_relax(chip->dev);
 	mutex_unlock(&chip->fg_lock);
 	if (ret)
 		return ret;
@@ -2674,11 +2695,33 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 		ret = pm8150b_set_pd_input_voltage(chip,
 						   chip->usb_voltage_max_uv);
 	} else {
-		ret = pm8150b_set_fsw(chip, s->wireless ? chip->qi_profile.voltage_uv :
-						       PM8150B_USB_VOLTAGE_5V_UV);
+		if (!s->usb_present && !s->wireless)
+			/* Match downstream freq_removal (1050 kHz) when unplugged. */
+			ret = regmap_write(chip->regmap, PM8150B_DCDC_FSW_SEL,
+					   PM8150B_FSW_REMOVAL);
+		else
+			ret = pm8150b_set_fsw(chip, s->wireless ? chip->qi_profile.voltage_uv :
+							       PM8150B_USB_VOLTAGE_5V_UV);
 		if (!ret)
 			ret = regmap_write(chip->regmap,
 					   PM8150B_USB_ADAPTER_ALLOW_OVERRIDE, 0);
+	}
+	if (ret)
+		return ret;
+	/* Discharge floating USBIN when neither Sink nor OTG Source is active. */
+	if (s->usb_present || chip->typec_online) {
+		ret = regmap_update_bits(chip->regmap, PM8150B_USB_CMD_PULLDOWN,
+					 PM8150B_EN_PULLDOWN_USB_IN, 0);
+	} else {
+		unsigned int otg_cmd = 0;
+
+		ret = regmap_read(chip->regmap, PM8150B_DCDC_CMD_OTG, &otg_cmd);
+		if (!ret)
+			ret = regmap_update_bits(chip->regmap,
+						 PM8150B_USB_CMD_PULLDOWN,
+						 PM8150B_EN_PULLDOWN_USB_IN,
+						 (otg_cmd & PM8150B_OTG_EN) ?
+						 0 : PM8150B_EN_PULLDOWN_USB_IN);
 	}
 	if (ret)
 		return ret;
@@ -4903,6 +4946,11 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (!chip->regmap)
 		return dev_err_probe(chip->dev, -ENODEV, "PMIC regmap not found\n");
 	mutex_init(&chip->fg_lock);
+	cpu_latency_qos_add_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
+	ret = devm_add_action_or_reset(chip->dev, pm8150b_remove_fg_qos,
+				       &chip->fg_qos);
+	if (ret)
+		return ret;
 	init_completion(&chip->fg_mem_attn);
 	init_completion(&chip->fg_soc_ready);
 	INIT_WORK(&chip->fg_esr_work, pm8150b_fg_esr_work);
