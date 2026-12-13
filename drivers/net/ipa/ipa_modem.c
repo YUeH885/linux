@@ -240,23 +240,6 @@ static void ipa_modem_netdev_setup(struct net_device *netdev)
 	netdev->hw_features = NETIF_F_SG;
 }
 
-/** ipa_modem_suspend() - suspend callback
- * @netdev:	Network device
- *
- * Suspend the modem's endpoints.
- */
-void ipa_modem_suspend(struct net_device *netdev)
-{
-	struct ipa_priv *priv;
-
-	if (!(netdev->flags & IFF_UP))
-		return;
-
-	priv = netdev_priv(netdev);
-	ipa_endpoint_suspend_one(priv->rx);
-	ipa_endpoint_suspend_one(priv->tx);
-}
-
 /**
  * ipa_modem_wake_queue_work() - enable modem netdev queue
  * @work:	Work structure
@@ -291,12 +274,8 @@ static void ipa_modem_wake_queue_work(struct work_struct *work)
 		(void)pm_runtime_put_autosuspend(dev);
 }
 
-/** ipa_modem_resume() - resume callback for runtime_pm
- * @dev: pointer to device
- *
- * Resume the modem's endpoints.
- */
-void ipa_modem_resume(struct net_device *netdev)
+/** ipa_modem_wake_queue() - arrange to wake the modem TX queue after resume */
+void ipa_modem_wake_queue(struct net_device *netdev)
 {
 	struct ipa_priv *priv;
 
@@ -304,10 +283,6 @@ void ipa_modem_resume(struct net_device *netdev)
 		return;
 
 	priv = netdev_priv(netdev);
-	ipa_endpoint_resume_one(priv->tx);
-	ipa_endpoint_resume_one(priv->rx);
-
-	/* Arrange for the TX queue to be restarted */
 	(void)queue_pm_work(&priv->work);
 }
 

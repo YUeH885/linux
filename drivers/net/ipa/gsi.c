@@ -953,6 +953,8 @@ int gsi_channel_start(struct gsi *gsi, u32 channel_id)
 	if (ret) {
 		gsi_irq_ieob_disable_one(gsi, channel->evt_ring_id);
 		napi_disable(&channel->napi);
+	} else {
+		gsi->started_bitmap |= BIT(channel_id);
 	}
 
 	return ret;
@@ -1005,6 +1007,7 @@ int gsi_channel_stop(struct gsi *gsi, u32 channel_id)
 		return ret;
 
 	/* Disable the completion interrupt and NAPI if successful */
+	gsi->started_bitmap &= ~BIT(channel_id);
 	gsi_irq_ieob_disable_one(gsi, channel->evt_ring_id);
 	napi_disable(&channel->napi);
 
@@ -1055,16 +1058,46 @@ int gsi_channel_resume(struct gsi *gsi, u32 channel_id)
 	return __gsi_channel_start(channel, true);
 }
 
-/* Prevent all GSI interrupts while suspended */
+/* Prevent all GSI interrupts and drain NAPI polls while suspended */
 void gsi_suspend(struct gsi *gsi)
 {
+	u32 mask = gsi->started_bitmap;
+
 	disable_irq(gsi->irq);
+
+	/* Ensure no poll scheduled before disable_irq() touches gated GSI regs. */
+	while (mask) {
+		u32 channel_id = __ffs(mask);
+
+		mask ^= BIT(channel_id);
+		napi_disable(&gsi->channel[channel_id].napi);
+	}
 }
 
 /* Allow all GSI interrupts again when resuming */
 void gsi_resume(struct gsi *gsi)
 {
+	u32 mask = gsi->started_bitmap;
+	u32 resched_mask = 0;
+
+	while (mask) {
+		u32 channel_id = __ffs(mask);
+		struct gsi_channel *channel = &gsi->channel[channel_id];
+
+		mask ^= BIT(channel_id);
+		napi_enable(&channel->napi);
+		if (!(gsi->ieob_enabled_bitmap & BIT(channel->evt_ring_id)))
+			resched_mask |= BIT(channel_id);
+	}
+
 	enable_irq(gsi->irq);
+
+	while (resched_mask) {
+		u32 channel_id = __ffs(resched_mask);
+
+		resched_mask ^= BIT(channel_id);
+		napi_schedule(&gsi->channel[channel_id].napi);
+	}
 }
 
 void gsi_trans_tx_committed(struct gsi_trans *trans)

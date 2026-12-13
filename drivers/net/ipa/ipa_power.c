@@ -167,7 +167,12 @@ static int ipa_runtime_resume(struct device *dev)
 	/* Endpoints aren't usable until setup is complete */
 	if (ipa->setup_complete) {
 		gsi_resume(&ipa->gsi);
-		ipa_endpoint_resume(ipa);
+		ret = ipa_endpoint_resume(ipa);
+		if (ret) {
+			gsi_suspend(&ipa->gsi);
+			ipa_power_disable(ipa);
+			return ret;
+		}
 	}
 
 	return 0;
