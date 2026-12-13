@@ -1877,14 +1877,14 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
 			ret, endpoint_id);
 }
 
-static void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
+static int ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 {
 	struct device *dev = endpoint->ipa->dev;
 	struct gsi *gsi = &endpoint->ipa->gsi;
 	int ret;
 
 	if (!test_bit(endpoint->endpoint_id, endpoint->ipa->enabled))
-		return;
+		return 0;
 
 	if (!endpoint->toward_ipa) {
 		ipa_endpoint_replenish_disable(endpoint);
@@ -1892,9 +1892,16 @@ static void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 	}
 
 	ret = gsi_channel_suspend(gsi, endpoint->channel_id);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "error %d suspending channel %u\n", ret,
 			endpoint->channel_id);
+		if (!endpoint->toward_ipa) {
+			(void)ipa_endpoint_program_suspend(endpoint, false);
+			ipa_endpoint_replenish_enable(endpoint);
+		}
+	}
+
+	return ret;
 }
 
 static int ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
@@ -1928,21 +1935,33 @@ static const enum ipa_endpoint_name ipa_v4_1_data_endpoints[] = {
 	IPA_ENDPOINT_AP_MODEM_TX,
 };
 
-void ipa_endpoint_suspend(struct ipa *ipa)
+int ipa_endpoint_suspend(struct ipa *ipa)
 {
 	struct ipa_endpoint **map = ipa->name_map;
 	u32 i;
 
 	if (ipa->version == IPA_VERSION_4_1) {
-		for (i = 0; i < ARRAY_SIZE(ipa_v4_1_data_endpoints); i++)
-			ipa_endpoint_suspend_one(map[ipa_v4_1_data_endpoints[i]]);
-		return;
+		for (i = 0; i < ARRAY_SIZE(ipa_v4_1_data_endpoints); i++) {
+			int ret;
+
+			ret = ipa_endpoint_suspend_one(map[ipa_v4_1_data_endpoints[i]]);
+			if (ret) {
+				while (i--)
+					ipa_endpoint_resume_one(map[ipa_v4_1_data_endpoints[i]]);
+				if (ipa->modem_netdev)
+					ipa_modem_wake_queue(ipa->modem_netdev);
+				return ret;
+			}
+		}
+		return 0;
 	}
 
 	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_MODEM_RX]);
 	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_MODEM_TX]);
 	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_LAN_RX]);
 	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_COMMAND_TX]);
+
+	return 0;
 }
 
 int ipa_endpoint_resume(struct ipa *ipa)
