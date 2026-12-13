@@ -320,22 +320,21 @@ static const struct ipa_interconnect_data ipa_interconnect_data[] = {
 		.peak_bandwidth		= 600000,	/* 600 MBps */
 		.average_bandwidth	= 80000,	/* 80 MBps */
 	},
-	/* Average bandwidth is unused for the next two interconnects */
 	{
 		.name			= "imem",
 		.peak_bandwidth		= 350000,	/* 350 MBps */
-		.average_bandwidth	= 0,		/* unused */
+		.average_bandwidth	= 80000,	/* 80 MBps */
 	},
 	{
 		.name			= "config",
 		.peak_bandwidth		= 40000,	/* 40 MBps */
-		.average_bandwidth	= 0,		/* unused */
+		.average_bandwidth	= 40000,	/* 40 MBps */
 	},
 };
 
 /* Clock and interconnect configuration data for an SoC having IPA v4.1 */
 static const struct ipa_power_data ipa_power_data = {
-	.core_clock_rate	= 60 * 1000 * 1000,	/* Hz, SVS2 */
+	.core_clock_rate	= 125 * 1000 * 1000,	/* Hz, SVS2 IP0 vote */
 	.interconnect_count	= ARRAY_SIZE(ipa_interconnect_data),
 	.interconnect_data	= ipa_interconnect_data,
 };

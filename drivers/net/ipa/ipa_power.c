@@ -97,6 +97,19 @@ static int ipa_power_enable(struct ipa *ipa)
 	struct ipa_power *power = ipa->power;
 	int ret;
 
+	/* SM8150 needs the initial IP0 vote before the interconnect votes. */
+	if (ipa->version == IPA_VERSION_4_1) {
+		ret = clk_prepare_enable(power->core);
+		if (ret)
+			return ret;
+
+		ret = icc_bulk_enable(power->interconnect_count, power->interconnect);
+		if (ret)
+			clk_disable_unprepare(power->core);
+
+		return ret;
+	}
+
 	ret = icc_bulk_enable(power->interconnect_count, power->interconnect);
 	if (ret)
 		return ret;
@@ -115,6 +128,12 @@ static int ipa_power_enable(struct ipa *ipa)
 static void ipa_power_disable(struct ipa *ipa)
 {
 	struct ipa_power *power = ipa->power;
+
+	if (ipa->version == IPA_VERSION_4_1) {
+		icc_bulk_disable(power->interconnect_count, power->interconnect);
+		clk_disable_unprepare(power->core);
+		return;
+	}
 
 	clk_disable_unprepare(power->core);
 
