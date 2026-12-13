@@ -13,6 +13,7 @@
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6voice.h>
 #include <dt-bindings/sound/qcom,wcd934x.h>
+#include <dt-bindings/thermal/thermal.h>
 #include "sm8150.dtsi"
 #include "pm8150.dtsi"
 #include "pm8150b.dtsi"
@@ -351,6 +352,77 @@
 	};
 
 	thermal-zones {
+		bcl-lvl0-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&pm8150b_bcl 0>;
+
+			trips {
+				bcl_lvl0: bcl-lvl0 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bcl_lvl0>;
+					cooling-device =
+						<&cpu7 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&gpu 2 2>;
+				};
+			};
+		};
+
+		bcl-lvl1-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&pm8150b_bcl 1>;
+
+			trips {
+				bcl_lvl1: bcl-lvl1 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bcl_lvl1>;
+					cooling-device =
+						<&cpu4 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu7 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&gpu 3 3>;
+				};
+			};
+		};
+
+		bcl-lvl2-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&pm8150b_bcl 2>;
+
+			trips {
+				bcl_lvl2: bcl-lvl2 {
+					temperature = <1>;
+					hysteresis = <0>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bcl_lvl2>;
+					cooling-device =
+						<&cpu4 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&cpu7 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
+						<&gpu THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>;
+				};
+			};
+		};
+
 		pa0-thermal {
 			thermal-sensors = <&pm8150_adc_tm 2>;
 
@@ -960,9 +1032,9 @@
 		};
 
 		vreg_l11c_3p3: ldo11 {
-			regulator-min-microvolt = <3000000>;
+			regulator-min-microvolt = <3312000>;
 			regulator-max-microvolt = <3312000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
 		};
 	};
 };
@@ -1830,6 +1902,7 @@
 };
 
 &usb_1_hsphy {
+	qcom,pre-emphasis-amplitude-bp = <10000>;
 	status = "okay";
 	vdda-pll-supply = <&vdd_usb_hs_core>;
 	vdda33-supply = <&vdda_usb_hs_3p1>;
@@ -1856,9 +1929,10 @@
 &usb_1_dwc3 {
 	usb-psy-name = "usb";
 	dr_mode = "otg";
-	/* DWC31 core_init accesses LLUCTL at offset 0xd024. */
+	/* Include the DWC31 link registers. */
 	reg = <0 0x0a600000 0 0xe000>;
 	maximum-speed = "super-speed";
+	snps,usb31-short-u3-exit-quirk;
 	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
 	phy-names = "usb2-phy", "usb3-phy";
 	usb-role-switch;
@@ -2034,6 +2108,16 @@
 			qcom,fg-batt-therm-freq = <8>;
 			qcom,usb-c-port = <&pm8150b_typec>;
 			wakeup-source;
+		};
+
+		pm8150b_bcl: bcl@1d00 {
+			compatible = "qcom,pm8150b-bcl";
+			reg = <0x1d00>;
+			interrupts = <0x2 0x1d 0x0 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x1d 0x1 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x1d 0x2 IRQ_TYPE_EDGE_RISING>;
+			#thermal-sensor-cells = <1>;
+			qcom,ibat-limits-microamp = <4000000 4800000>;
 		};
 	};
 };
