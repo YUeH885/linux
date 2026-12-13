@@ -53,6 +53,7 @@ struct qcom_pas_data {
 	unsigned int minidump_id;
 	bool auto_boot;
 	bool decrypt_shutdown;
+	bool proxy_vote_shutdown;
 
 	char **proxy_pd_names;
 
@@ -97,6 +98,7 @@ struct qcom_pas {
 	int crash_reason_smem;
 	unsigned int smem_host_id;
 	bool decrypt_shutdown;
+	bool proxy_vote_shutdown;
 	const char *info_name;
 
 	const struct firmware *firmware;
@@ -166,23 +168,27 @@ static void qcom_pas_minidump(struct rproc *rproc)
 	pas->mem_region = NULL;
 }
 
-static int qcom_pas_pds_enable(struct qcom_pas *pas, struct device **pds,
-			       size_t pd_count)
+static int qcom_pas_proxy_enable(struct qcom_pas *pas)
 {
+	struct device **pds = pas->proxy_pds;
 	int ret;
 	int i;
 
-	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
-		ret = pm_runtime_get_sync(pds[i]);
+	for (i = 0; i < pas->proxy_pd_count; i++) {
+		ret = dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
+		if (ret)
+			goto unroll_pd_votes;
+
+		ret = pm_runtime_resume_and_get(pds[i]);
 		if (ret < 0) {
-			pm_runtime_put_noidle(pds[i]);
 			dev_pm_genpd_set_performance_state(pds[i], 0);
 			goto unroll_pd_votes;
 		}
 	}
 
-	return 0;
+	ret = clk_prepare_enable(pas->xo);
+	if (!ret)
+		return 0;
 
 unroll_pd_votes:
 	for (i--; i >= 0; i--) {
@@ -191,16 +197,16 @@ unroll_pd_votes:
 	}
 
 	return ret;
-};
+}
 
-static void qcom_pas_pds_disable(struct qcom_pas *pas, struct device **pds,
-				 size_t pd_count)
+static void qcom_pas_proxy_disable(struct qcom_pas *pas)
 {
 	int i;
 
-	for (i = 0; i < pd_count; i++) {
-		dev_pm_genpd_set_performance_state(pds[i], 0);
-		pm_runtime_put(pds[i]);
+	clk_disable_unprepare(pas->xo);
+	for (i = 0; i < pas->proxy_pd_count; i++) {
+		dev_pm_genpd_set_performance_state(pas->proxy_pds[i], 0);
+		pm_runtime_put(pas->proxy_pds[i]);
 	}
 }
 
@@ -292,17 +298,13 @@ static int qcom_pas_start(struct rproc *rproc)
 	if (ret)
 		return ret;
 
-	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
-	if (ret < 0)
-		goto disable_irqs;
-
-	ret = clk_prepare_enable(pas->xo);
+	ret = qcom_pas_proxy_enable(pas);
 	if (ret)
-		goto disable_proxy_pds;
+		goto disable_irqs;
 
 	ret = clk_prepare_enable(pas->aggre2_clk);
 	if (ret)
-		goto disable_xo_clk;
+		goto disable_proxy;
 
 	if (pas->cx_supply) {
 		ret = regulator_enable(pas->cx_supply);
@@ -381,10 +383,8 @@ disable_cx_supply:
 		regulator_disable(pas->cx_supply);
 disable_aggre2_clk:
 	clk_disable_unprepare(pas->aggre2_clk);
-disable_xo_clk:
-	clk_disable_unprepare(pas->xo);
-disable_proxy_pds:
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+disable_proxy:
+	qcom_pas_proxy_disable(pas);
 disable_irqs:
 	qcom_q6v5_unprepare(&pas->q6v5);
 
@@ -403,13 +403,13 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 	if (pas->cx_supply)
 		regulator_disable(pas->cx_supply);
 	clk_disable_unprepare(pas->aggre2_clk);
-	clk_disable_unprepare(pas->xo);
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	qcom_pas_proxy_disable(pas);
 }
 
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
+	bool voted = false;
 	int handover;
 	int dtb_ret;
 	int ret;
@@ -418,9 +418,23 @@ static int qcom_pas_stop(struct rproc *rproc)
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
-	ret = qcom_pas_shutdown(pas->pas_id);
-	if (ret && pas->decrypt_shutdown)
-		ret = qcom_pas_shutdown_poll_decrypt(pas);
+	/* The modem may have dropped its own CX, MSS and XO votes after a crash. */
+	if (pas->proxy_vote_shutdown) {
+		ret = qcom_pas_proxy_enable(pas);
+		if (ret)
+			dev_err(pas->dev, "failed to enable proxy votes for shutdown: %d\n", ret);
+		else
+			voted = true;
+	}
+
+	if (!pas->proxy_vote_shutdown || voted) {
+		ret = qcom_pas_shutdown(pas->pas_id);
+		if (ret && pas->decrypt_shutdown)
+			ret = qcom_pas_shutdown_poll_decrypt(pas);
+	}
+
+	if (voted)
+		qcom_pas_proxy_disable(pas);
 
 	if (ret)
 		dev_err(pas->dev, "failed to shutdown: %d\n", ret);
@@ -879,6 +893,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	pas->info_name = desc->sysmon_name;
 	pas->smem_host_id = desc->smem_host_id;
 	pas->decrypt_shutdown = desc->decrypt_shutdown;
+	pas->proxy_vote_shutdown = desc->proxy_vote_shutdown;
 	pas->region_assign_idx = desc->region_assign_idx;
 	pas->region_assign_count = min_t(int, MAX_ASSIGN_COUNT, desc->region_assign_count);
 	pas->region_assign_vmid = desc->region_assign_vmid;
@@ -1367,6 +1382,24 @@ static const struct qcom_pas_data mpss_resource_init = {
 	.pas_id = 4,
 	.minidump_id = 3,
 	.auto_boot = false,
+	.proxy_pd_names = (char*[]){
+		"cx",
+		"mss",
+		NULL
+	},
+	.load_state = "modem",
+	.ssr_name = "mpss",
+	.sysmon_name = "modem",
+	.ssctl_id = 0x12,
+};
+
+static const struct qcom_pas_data sm8150_mpss_resource = {
+	.crash_reason_smem = 421,
+	.firmware_name = "modem.mdt",
+	.pas_id = 4,
+	.minidump_id = 3,
+	.auto_boot = false,
+	.proxy_vote_shutdown = true,
 	.proxy_pd_names = (char*[]){
 		"cx",
 		"mss",
@@ -1914,7 +1947,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm6375-mpss-pas", .data = &sm6375_mpss_resource },
 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource },
 	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource },
-	{ .compatible = "qcom,sm8150-mpss-pas", .data = &mpss_resource_init },
+	{ .compatible = "qcom,sm8150-mpss-pas", .data = &sm8150_mpss_resource },
 	{ .compatible = "qcom,sm8150-slpi-pas", .data = &sdm845_slpi_resource_init },
 	{ .compatible = "qcom,sm8250-adsp-pas", .data = &sm8250_adsp_resource },
 	{ .compatible = "qcom,sm8250-cdsp-pas", .data = &sm8250_cdsp_resource },
