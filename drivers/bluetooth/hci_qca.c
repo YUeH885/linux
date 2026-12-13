@@ -2358,13 +2358,14 @@ static int qca_regulator_enable(struct qca_serdev *qcadev)
 	if (ret)
 		return ret;
 
-	power->vregs_on = true;
-
 	ret = clk_prepare_enable(qcadev->susclk);
-	if (ret)
-		qca_regulator_disable(qcadev);
+	if (ret) {
+		regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+		return ret;
+	}
 
-	return ret;
+	power->vregs_on = true;
+	return 0;
 }
 
 static void qca_regulator_disable(struct qca_serdev *qcadev)
@@ -2380,7 +2381,9 @@ static void qca_regulator_disable(struct qca_serdev *qcadev)
 	if (!power->vregs_on)
 		return;
 
-	regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+	if (regulator_bulk_disable(power->num_vregs, power->vreg_bulk))
+		return;
+
 	power->vregs_on = false;
 
 	clk_disable_unprepare(qcadev->susclk);
