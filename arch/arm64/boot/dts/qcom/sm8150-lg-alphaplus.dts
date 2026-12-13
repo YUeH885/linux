@@ -86,6 +86,7 @@
 			console-size = <0x40000>;
 			pmsg-size = <0x40000>;
 			ecc-size = <16>;
+			max-reason = <0>;
 			no-map;
 		};
 
