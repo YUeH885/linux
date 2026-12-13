@@ -439,6 +439,10 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	if (ret)
 		dev_err(dev, "error %d stopping modem\n", ret);
 
+	/* IPA v4.1 must halt both directions before the modem resets its rings. */
+	if (ipa->version == IPA_VERSION_4_1)
+		ipa_endpoint_modem_halt_all(ipa);
+
 	/* Now prepare for the next modem boot */
 	ret = ipa_mem_zero_modem(ipa);
 	if (ret)

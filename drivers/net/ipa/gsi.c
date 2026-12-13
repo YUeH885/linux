@@ -1253,8 +1253,8 @@ static void gsi_isr_gp_int1(struct gsi *gsi)
 	 * "owns" channels even when the AP allocates them, and have no
 	 * way of knowing whether a modem channel's state has been changed.
 	 *
-	 * We also use GENERIC commands to enable/disable channel flow
-	 * control for IPA v4.2+.
+	 * IPA v4.1 also halts modem channels before a modem restart.
+	 * IPA v4.2+ uses GENERIC commands for channel flow control.
 	 *
 	 * It is recommended that we halt the modem channels we allocated
 	 * when shutting down, but it's possible the channel isn't running
@@ -1822,7 +1822,7 @@ static int gsi_modem_channel_alloc(struct gsi *gsi, u32 channel_id)
 				   GSI_GENERIC_ALLOCATE_CHANNEL, 0);
 }
 
-static void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
+static void __gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
 {
 	u32 retries = GSI_CHANNEL_MODEM_HALT_RETRIES;
 	int ret;
@@ -1835,6 +1835,13 @@ static void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
 	if (ret)
 		dev_err(gsi->dev, "error %d halting modem channel %u\n",
 			ret, channel_id);
+}
+
+void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
+{
+	mutex_lock(&gsi->mutex);
+	__gsi_modem_channel_halt(gsi, channel_id);
+	mutex_unlock(&gsi->mutex);
 }
 
 /* Enable or disable flow control for a modem GSI TX channel (IPA v4.2+) */
@@ -1919,7 +1926,7 @@ err_unwind_modem:
 
 		mask ^= BIT(channel_id);
 
-		gsi_modem_channel_halt(gsi, channel_id);
+		__gsi_modem_channel_halt(gsi, channel_id);
 	}
 
 err_unwind:
@@ -1946,7 +1953,7 @@ static void gsi_channel_teardown(struct gsi *gsi)
 
 		mask ^= BIT(channel_id);
 
-		gsi_modem_channel_halt(gsi, channel_id);
+		__gsi_modem_channel_halt(gsi, channel_id);
 	}
 
 	channel_id = gsi->channel_count - 1;
