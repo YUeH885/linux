@@ -79,6 +79,9 @@
 #define ADC5_CONV_TIME_MAX_US			264
 #define ADC5_CXSD_BLOCK_LATENCY_US		100
 #define ADC5_CONV_TIME_RETRY			400
+#define ADC5_CONV_FALLBACK_MIN_US		10000
+#define ADC5_CONV_FALLBACK_MAX_US		11000
+#define ADC5_CONV_FALLBACK_RETRY		30
 #define ADC5_CONV_TIMEOUT			msecs_to_jiffies(100)
 
 /* Digital version >= 5.3 supports hw_settle_2 */
@@ -204,7 +207,13 @@ static int adc5_read_voltage_data(struct adc5_chip *adc, u16 *data)
 
 static int adc5_poll_wait_eoc(struct adc5_chip *adc)
 {
-	unsigned int count, retry = ADC5_CONV_TIME_RETRY;
+	unsigned int count;
+	unsigned int retry = adc->poll_eoc ? ADC5_CONV_TIME_RETRY :
+					     ADC5_CONV_FALLBACK_RETRY;
+	unsigned long min_us = adc->poll_eoc ? ADC5_CONV_TIME_MIN_US :
+					       ADC5_CONV_FALLBACK_MIN_US;
+	unsigned long max_us = adc->poll_eoc ? ADC5_CONV_TIME_MAX_US :
+					       ADC5_CONV_FALLBACK_MAX_US;
 	u8 status1;
 	int ret;
 
@@ -218,7 +227,7 @@ static int adc5_poll_wait_eoc(struct adc5_chip *adc)
 		if (status1 == ADC5_USR_STATUS1_EOC)
 			return 0;
 
-		usleep_range(ADC5_CONV_TIME_MIN_US, ADC5_CONV_TIME_MAX_US);
+		usleep_range(min_us, max_us);
 	}
 
 	return -ETIMEDOUT;
