@@ -1278,6 +1278,7 @@ static bool dsi_7nm_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
 
 static int dsi_7nm_phy_set_ulps(struct msm_dsi_phy *phy, bool enable)
 {
+	struct dsi_pll_7nm *pll = phy->pll_data;
 	void __iomem *base = phy->base;
 	const u32 lanes = GENMASK(4, 0);
 	u32 status;
@@ -1310,6 +1311,11 @@ static int dsi_7nm_phy_set_ulps(struct msm_dsi_phy *phy, bool enable)
 	status = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);
 	if (status & lanes)
 		return -EIO;
+
+	/* Retiming must use the restored link clocks before the lanes leave ULPS. */
+	writel(0, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+	writel(1, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+	dsi_pll_cmn_clk_cfg1_update(pll, DSI_7nm_PHY_CMN_CLK_CFG1_CLK_EN_SEL, 0);
 
 	dsi_phy_hw_v4_0_config_lpcdrx(phy, true);
 	writel(lanes, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL2);
