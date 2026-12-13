@@ -387,6 +387,9 @@ static int pm8150b_parallel_fcc(int total_ua, int settled_ua,
 #define PM8150B_FG_CC_SOC_SW_V2		0x4994
 #define PM8150B_FG_CC_SOC_V2		0x4998
 
+#define PM8150B_QNOVO_PE_CTRL		0xb045
+#define PM8150B_QNOVO_PTRAIN_EN		BIT(7)
+
 #define PM8150B_FG_PROFILE_PREFIX_LEN	24
 #define PM8150B_FG_PROFILE_FIRST_LEN	210
 #define PM8150B_FG_PROFILE_RESTARTED	BIT(3)
@@ -729,7 +732,7 @@ struct pm8150b_charger {
 	bool hw_connector_mitigation;
 	bool hw_skin_temp_mitigation;
 	int charge_phase;
-	int fg_smb_measure_enabled;
+	bool fg_smb_measure_enabled;
 	bool fg_gen4_v1;
 	bool fg_rslow_scale_wa;
 	enum pm8150b_temp_zone temp_zone;
@@ -933,6 +936,7 @@ cleanup:
 static int pm8150b_fg_init(struct pm8150b_charger *chip)
 {
 	const struct qcom_spmi_pmic *pmic;
+	unsigned int cnv_cfg;
 	u32 therm_freq = PM8150B_FG_THERM_FREQ_DEFAULT;
 	int ret;
 
@@ -951,10 +955,6 @@ static int pm8150b_fg_init(struct pm8150b_charger *chip)
 	}
 
 	ret = pm8150b_fg_clear_dma_errors(chip);
-	if (ret)
-		return ret;
-
-	ret = pm8150b_fg_clear_ima_errors(chip);
 	if (ret)
 		return ret;
 
@@ -979,6 +979,11 @@ static int pm8150b_fg_init(struct pm8150b_charger *chip)
 			   PM8150B_FG_ALG_ACTIVE_PEEK_CFG);
 	if (ret)
 		return ret;
+
+	ret = regmap_read(chip->regmap, PM8150B_FG_CNV_CHAR_CFG, &cnv_cfg);
+	if (ret)
+		return ret;
+	chip->fg_smb_measure_enabled = !!(cnv_cfg & PM8150B_FG_SMB_MEASURE_EN);
 
 	return regmap_write(chip->regmap, PM8150B_FG_BATT_THERM_FREQ, therm_freq);
 }
@@ -1446,7 +1451,9 @@ static int pm8150b_fg_init_esr(struct pm8150b_charger *chip)
 	ret = pm8150b_fg_write_sram(chip, PM8150B_FG_ESR_PULSE_THR, &pulse_threshold, 1);
 	if (ret)
 		return ret;
+	mutex_lock(&chip->fg_lock);
 	ret = regmap_update_bits(chip->regmap, PM8150B_FG_ESR_PULL_DOWN, GENMASK(3, 2), BIT(2));
+	mutex_unlock(&chip->fg_lock);
 	if (ret)
 		return ret;
 
@@ -2288,77 +2295,46 @@ static bool pm8150b_icl_is_usb51_step(int current_ua, unsigned int *icl_options)
 static int pm8150b_set_usb_icl(struct pm8150b_charger *chip, int current_ua,
 			       bool usb_present)
 {
-	unsigned int icl_options;
+	unsigned int icl_options = PM8150B_USBIN_MODE_CHG;
+	unsigned int icl_mask = PM8150B_USBIN_MODE_CHG;
 	int old_icl_ua = chip->applied_icl_ua;
+	bool cacheable = usb_present == chip->input_present;
+	bool usb51;
 	int ret;
 
 	current_ua = clamp(current_ua, 0, PM8150B_USB_ICL_FAST_5V_UA);
 	current_ua = rounddown(current_ua, PM8150B_USB_ICL_STEP_UA);
-	if (current_ua == chip->applied_icl_ua)
+	if (cacheable && current_ua == old_icl_ua)
 		return 0;
-	/* A failed multi-register update must not leave a valid cached limit. */
+	/* Invalidate the cached limit before changing the input mode. */
 	chip->applied_icl_ua = -1;
 	ret = regmap_write(chip->regmap, PM8150B_USB_ICL_CFG,
 			   current_ua / PM8150B_USB_ICL_STEP_UA);
 	if (ret)
 		return ret;
 
-	if (!usb_present) {
-		/*
-		 * Keep HW_AUTO_MODE (CMD_ICL_OVERRIDE=0) and avoid triggering
-		 * AICL reruns when no USB source is attached.
-		 */
-		ret = regmap_update_bits(chip->regmap, PM8150B_CMD_ICL_OVERRIDE,
-					 PM8150B_ICL_OVERRIDE, 0);
-		if (!ret)
-			chip->applied_icl_ua = current_ua;
-		return ret;
-	}
-
-	if (pm8150b_icl_is_usb51_step(current_ua, &icl_options)) {
-		ret = regmap_update_bits(chip->regmap, PM8150B_USB_ICL_OPTIONS,
-					 PM8150B_USB3P0_SEL |
-					 PM8150B_USB51_MODE |
-					 PM8150B_USBIN_MODE_CHG, icl_options);
-		if (ret)
-			return ret;
-		ret = regmap_update_bits(chip->regmap,
-					 PM8150B_CMD_ICL_OVERRIDE,
-					 PM8150B_ICL_OVERRIDE,
-					 PM8150B_ICL_OVERRIDE);
-		if (ret)
-			return ret;
-
-		ret = regmap_update_bits(chip->regmap, PM8150B_USB_LOAD_CFG,
-					 PM8150B_ICL_OVERRIDE_AFTER_APSD, 0);
-		if (ret)
-			return ret;
-		/* USB51 mode always needs AICL to re-evaluate the input. */
-		ret = pm8150b_rerun_aicl(chip);
-		if (!ret)
-			chip->applied_icl_ua = current_ua;
-		return ret;
-	}
+	usb51 = usb_present && pm8150b_icl_is_usb51_step(current_ua, &icl_options);
+	if (usb51)
+		icl_mask |= PM8150B_USB3P0_SEL | PM8150B_USB51_MODE;
 
 	ret = regmap_update_bits(chip->regmap, PM8150B_USB_ICL_OPTIONS,
-				 PM8150B_USBIN_MODE_CHG,
-				 PM8150B_USBIN_MODE_CHG);
+				 icl_mask, icl_options);
 	if (ret)
 		return ret;
 	ret = regmap_update_bits(chip->regmap, PM8150B_CMD_ICL_OVERRIDE,
-				 PM8150B_ICL_OVERRIDE, 0);
+				 PM8150B_ICL_OVERRIDE, usb51 ? PM8150B_ICL_OVERRIDE : 0);
 	if (ret)
 		return ret;
-
 	ret = regmap_update_bits(chip->regmap, PM8150B_USB_LOAD_CFG,
 				 PM8150B_ICL_OVERRIDE_AFTER_APSD,
-				 PM8150B_ICL_OVERRIDE_AFTER_APSD);
+				 usb_present && !usb51 ? PM8150B_ICL_OVERRIDE_AFTER_APSD : 0);
 	if (ret)
 		return ret;
-	/* A settled input below the new limit only recovers after a rerun. */
-	if (current_ua > old_icl_ua)
+	/* Re-evaluate a USB51 step or a settled input below the new limit. */
+	if (usb_present && (usb51 || current_ua > old_icl_ua))
 		ret = pm8150b_rerun_aicl(chip);
-	if (!ret)
+	/* A policy fallback can select HW_AUTO while USB is still attached. */
+	if (!ret && cacheable)
 		chip->applied_icl_ua = current_ua;
 
 	return ret;
@@ -2500,37 +2476,18 @@ static int pm8150b_rerun_aicl(struct pm8150b_charger *chip)
 	if (val & PM8150B_USBIN_SUSPEND_STS)
 		return 0;
 
-	return regmap_update_bits(chip->regmap, PM8150B_AICL_CMD,
-				  PM8150B_RERUN_AICL,
-				  PM8150B_RERUN_AICL);
+	return regmap_write(chip->regmap, PM8150B_AICL_CMD,
+			    PM8150B_RERUN_AICL);
 }
 
-static int pm8150b_set_fsw(struct pm8150b_charger *chip, int voltage_uv)
+static unsigned int pm8150b_input_fsw(int voltage_uv)
 {
-	unsigned int fsw;
-
 	if (voltage_uv <= PM8150B_USB_VOLTAGE_5V_UV)
-		fsw = PM8150B_FSW_5V;
-	else if (voltage_uv < PM8150B_USB_VOLTAGE_9V_UV)
-		fsw = PM8150B_FSW_6V_8V;
-	else
-		fsw = PM8150B_FSW_9V;
+		return PM8150B_FSW_5V;
+	if (voltage_uv < PM8150B_USB_VOLTAGE_9V_UV)
+		return PM8150B_FSW_6V_8V;
 
-	return regmap_write(chip->regmap, PM8150B_DCDC_FSW_SEL, fsw);
-}
-
-static int pm8150b_set_pd_input_voltage(struct pm8150b_charger *chip,
-					int voltage_uv)
-{
-	int ret;
-
-	ret = pm8150b_set_fsw(chip, voltage_uv);
-	if (ret)
-		return ret;
-
-	return regmap_write(chip->regmap, PM8150B_USB_ADAPTER_ALLOW_OVERRIDE,
-			    voltage_uv > PM8150B_USB_VOLTAGE_5V_UV ?
-			    PM8150B_FORCE_9V : PM8150B_FORCE_5V);
+	return PM8150B_FSW_9V;
 }
 
 static int pm8150b_configure_recharge(struct pm8150b_charger *chip)
@@ -2723,7 +2680,10 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 				bool allow_parallel)
 {
 	union power_supply_propval val;
+	bool usb_input = s->usb_present || chip->typec_online;
 	unsigned int settled_icl_raw;
+	unsigned int allowance = 0;
+	unsigned int otg_cmd = 0;
 	int main_fcc_ua, parallel_fcc_ua;
 	int settled_icl_ua, settled_voltage_uv;
 	int total_fcc_ua, total_icl_ua, fv_uv;
@@ -2735,38 +2695,38 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 				  s->usb_present && !s->wireless);
 	if (ret)
 		return ret;
-	if (chip->pd_active && !s->wireless) {
-		ret = pm8150b_set_pd_input_voltage(chip,
-						   chip->usb_voltage_max_uv);
-	} else {
-		if (!s->usb_present && !s->wireless)
-			/* Match downstream freq_removal (1050 kHz) when unplugged. */
-			ret = regmap_write(chip->regmap, PM8150B_DCDC_FSW_SEL,
-					   PM8150B_FSW_REMOVAL);
-		else
-			ret = pm8150b_set_fsw(chip, s->wireless ? chip->qi_profile.voltage_uv :
-							       PM8150B_USB_VOLTAGE_5V_UV);
-		if (!ret)
-			ret = regmap_write(chip->regmap,
-					   PM8150B_USB_ADAPTER_ALLOW_OVERRIDE, 0);
+	if (chip->alphaplus || !usb_input) {
+		ret = regmap_read(chip->regmap, PM8150B_DCDC_CMD_OTG, &otg_cmd);
+		if (ret)
+			return ret;
 	}
+
+	/* Leave the switcher frequency under OTG control while sourcing VBUS. */
+	if (!(chip->alphaplus && (otg_cmd & PM8150B_OTG_EN))) {
+		unsigned int fsw;
+
+		if (s->wireless) {
+			fsw = pm8150b_input_fsw(chip->qi_profile.voltage_uv);
+		} else if (chip->pd_active) {
+			fsw = pm8150b_input_fsw(chip->usb_voltage_max_uv);
+			allowance = chip->usb_voltage_max_uv > PM8150B_USB_VOLTAGE_5V_UV ?
+				    PM8150B_FORCE_9V : PM8150B_FORCE_5V;
+		} else {
+			fsw = s->usb_present ? PM8150B_FSW_5V : PM8150B_FSW_REMOVAL;
+		}
+		ret = regmap_write(chip->regmap, PM8150B_DCDC_FSW_SEL, fsw);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_write(chip->regmap, PM8150B_USB_ADAPTER_ALLOW_OVERRIDE,
+			   allowance);
 	if (ret)
 		return ret;
 	/* Discharge floating USBIN when neither Sink nor OTG Source is active. */
-	if (s->usb_present || chip->typec_online) {
-		ret = regmap_update_bits(chip->regmap, PM8150B_USB_CMD_PULLDOWN,
-					 PM8150B_EN_PULLDOWN_USB_IN, 0);
-	} else {
-		unsigned int otg_cmd = 0;
-
-		ret = regmap_read(chip->regmap, PM8150B_DCDC_CMD_OTG, &otg_cmd);
-		if (!ret)
-			ret = regmap_update_bits(chip->regmap,
-						 PM8150B_USB_CMD_PULLDOWN,
-						 PM8150B_EN_PULLDOWN_USB_IN,
-						 (otg_cmd & PM8150B_OTG_EN) ?
-						 0 : PM8150B_EN_PULLDOWN_USB_IN);
-	}
+	ret = regmap_update_bits(chip->regmap, PM8150B_USB_CMD_PULLDOWN,
+				 PM8150B_EN_PULLDOWN_USB_IN,
+				 usb_input || (otg_cmd & PM8150B_OTG_EN) ?
+				 0 : PM8150B_EN_PULLDOWN_USB_IN);
 	if (ret)
 		return ret;
 	ret = regmap_update_bits(chip->regmap, PM8150B_USBIN_CMD_IL,
@@ -2879,20 +2839,19 @@ static int pm8150b_apply_limits(struct pm8150b_charger *chip,
 		if (ret)
 			goto parallel_failed;
 	}
-	ret = pm8150b_set_esr_fcc_control(chip, true);
-	if (ret)
-		goto parallel_failed;
 	ret = pm8150b_set_usb_icl(chip, total_icl_ua, true);
 	if (ret)
 		goto parallel_failed;
-	/* Renew the secondary watchdog lease only after applying all limits. */
-	chip->parallel_uncertain = true;
+	/* Renew the secondary watchdog lease after programming charge limits. */
 	ret = pm8150b_parallel_set(chip, POWER_SUPPLY_PROP_ONLINE, 1);
+	if (ret)
+		goto parallel_failed;
+	/* The fuel gauge needs the override only while both chargers are active. */
+	ret = pm8150b_set_esr_fcc_control(chip, true);
 	if (ret)
 		goto parallel_failed;
 
 	chip->parallel_enabled = true;
-	chip->parallel_uncertain = false;
 	chip->parallel_fcc_ua = parallel_fcc_ua;
 	chip->policy_fcc_ua = total_fcc_ua;
 	return pm8150b_set_charging(chip, true);
@@ -3423,10 +3382,6 @@ static void pm8150b_run_policy(struct pm8150b_charger *chip)
 	lockdep_assert_held(&chip->usb_lock);
 
 	ret = pm8150b_update_input(chip);
-	/* Feed the charger watchdog only when an external input is active. */
-	if (!ret && (chip->input_present || chip->wireless_present))
-		ret = regmap_write(chip->regmap, PM8150B_WDOG_PET,
-				   PM8150B_WDOG_PET_BIT);
 	if (ret) {
 		chip->fg_learn_base_uah = 0;
 		pm8150b_stop_charging(chip);
@@ -3550,12 +3505,8 @@ static int pm8150b_init_protocols(struct pm8150b_charger *chip)
 				 PM8150B_EN_STAT_CMD);
 	if (ret)
 		return ret;
-	ret = regmap_write(chip->regmap, PM8150B_USB_ADAPTER_ALLOW_CFG,
-			   PM8150B_ALLOW_5V_OR_9V);
-	if (ret)
-		return ret;
-
-	return pm8150b_set_fsw(chip, PM8150B_USB_VOLTAGE_5V_UV);
+	return regmap_write(chip->regmap, PM8150B_USB_ADAPTER_ALLOW_CFG,
+			    PM8150B_ALLOW_5V_OR_9V);
 }
 
 static bool pm8150b_is_pd_type(int type)
@@ -4058,7 +4009,9 @@ static int pm8150b_usb_get_property(struct power_supply *psy,
 			val->intval *= 5;
 		return ret;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		mutex_lock(&chip->usb_lock);
 		val->intval = chip->usb_voltage_max_uv;
+		mutex_unlock(&chip->usb_lock);
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		ret = regmap_read(chip->regmap, PM8150B_USB_ICL_CFG, &reg);
@@ -4071,7 +4024,10 @@ static int pm8150b_usb_get_property(struct power_supply *psy,
 			val->intval = reg * PM8150B_USB_ICL_STEP_UA;
 		return ret;
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		return pm8150b_usb_source(chip, &val->intval, &present);
+		mutex_lock(&chip->usb_lock);
+		ret = pm8150b_usb_source(chip, &val->intval, &present);
+		mutex_unlock(&chip->usb_lock);
+		return ret;
 	default:
 		return -EINVAL;
 	}
@@ -4300,12 +4256,14 @@ static int pm8150b_configure_mitigation(struct pm8150b_charger *chip)
 	if (!src_cfg)
 		src_cfg = PM8150B_THERMREG_SW_ICL_ADJUST;
 
-	ret = regmap_update_bits(chip->regmap, PM8150B_BATIF_ADC_CHANNEL_EN,
-				 PM8150B_CONN_THM_CHANNEL_EN |
-				 PM8150B_DIE_TEMP_CHANNEL_EN |
-				 PM8150B_MISC_THM_CHANNEL_EN, chan);
-	if (ret)
-		return ret;
+	if (chan) {
+		ret = regmap_update_bits(chip->regmap, PM8150B_BATIF_ADC_CHANNEL_EN,
+					 PM8150B_CONN_THM_CHANNEL_EN |
+					 PM8150B_DIE_TEMP_CHANNEL_EN |
+					 PM8150B_MISC_THM_CHANNEL_EN, chan);
+		if (ret)
+			return ret;
+	}
 
 	return regmap_update_bits(chip->regmap, PM8150B_THERMREG_SRC_CFG,
 				  PM8150B_THERMREG_MITIGATION_MASK, src_cfg);
@@ -4390,8 +4348,8 @@ static int pm8150b_enable_safety(struct pm8150b_charger *chip)
 	if (ret)
 		return ret;
 
-	return regmap_write(chip->regmap, PM8150B_WDOG_PET,
-			    PM8150B_WDOG_PET_BIT);
+	/* Clear any latched bark state before enabling the rising-edge IRQ. */
+	return regmap_write(chip->regmap, PM8150B_WDOG_PET, PM8150B_WDOG_PET_BIT);
 }
 
 static void pm8150b_schedule_policy_locked(struct pm8150b_charger *chip,
@@ -4658,19 +4616,12 @@ static irqreturn_t pm8150b_wdog_snarl_irq(int irq, void *data)
 static irqreturn_t pm8150b_wdog_bark_irq(int irq, void *data)
 {
 	struct pm8150b_charger *chip = data;
+	int ret;
 
-	mutex_lock(&chip->usb_lock);
-	if (!chip->shutting_down) {
-		/* Pet immediately on bark (matching downstream smb5) to prevent bite. */
-		regmap_write(chip->regmap, PM8150B_WDOG_PET, PM8150B_WDOG_PET_BIT);
-		if (!chip->suspended) {
-			pm8150b_run_policy(chip);
-		} else {
-			chip->policy_pending = true;
-			pm_system_wakeup();
-		}
-	}
-	mutex_unlock(&chip->usb_lock);
+	/* Service bark independently of the policy's ADC and fuel gauge accesses. */
+	ret = regmap_write(chip->regmap, PM8150B_WDOG_PET, PM8150B_WDOG_PET_BIT);
+	if (ret)
+		dev_err_ratelimited(chip->dev, "Failed to pet charger watchdog: %d\n", ret);
 
 	return IRQ_HANDLED;
 }
@@ -4724,11 +4675,13 @@ static irqreturn_t pm8150b_fg_mem_xcp_irq(int irq, void *data)
 	int ret, status_ret;
 
 	mutex_lock(&chip->fg_lock);
-	if (chip->shutting_down || chip->suspended) {
+	if (READ_ONCE(chip->suspended)) {
 		mutex_unlock(&chip->fg_lock);
 		return IRQ_HANDLED;
 	}
 	pm_stay_awake(chip->dev);
+	/* Keep CPUs out of cluster CXSD while recovering FG DMA/IMA errors. */
+	cpu_latency_qos_update_request(&chip->fg_qos, PM8150B_CXSD_BLOCK_LATENCY_US);
 
 	status_ret = regmap_read(chip->regmap, PM8150B_FG_MEM_INT_RT_STS, &status);
 	ret = pm8150b_fg_clear_dma_errors(chip);
@@ -4741,6 +4694,7 @@ static irqreturn_t pm8150b_fg_mem_xcp_irq(int irq, void *data)
 	if (ret)
 		dev_err_ratelimited(chip->dev, "Failed to recover FG IMA interface: %d\n", ret);
 
+	cpu_latency_qos_update_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
 	pm_relax(chip->dev);
 	mutex_unlock(&chip->fg_lock);
 
@@ -4989,6 +4943,14 @@ static int pm8150b_probe(struct platform_device *pdev)
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
 		return dev_err_probe(chip->dev, -ENODEV, "PMIC regmap not found\n");
+	if (chip->alphaplus) {
+		/* The factory Qnovo driver starts with its pulse train disabled. */
+		ret = regmap_clear_bits(chip->regmap, PM8150B_QNOVO_PE_CTRL,
+					PM8150B_QNOVO_PTRAIN_EN);
+		if (ret)
+			dev_warn(chip->dev, "Failed to disable Qnovo pulse train: %d\n", ret);
+	}
+
 	mutex_init(&chip->fg_lock);
 	cpu_latency_qos_add_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
 	ret = devm_add_action_or_reset(chip->dev, pm8150b_remove_fg_qos,
@@ -5006,9 +4968,9 @@ static int pm8150b_probe(struct platform_device *pdev)
 	/* Published supplies and IRQs must not schedule policy during probe. */
 	chip->shutting_down = true;
 	chip->usb_voltage_max_uv = PM8150B_USB_VOLTAGE_5V_UV;
+	chip->applied_icl_ua = -1;
 	chip->gadget_current_limit_ua = -1;
 	chip->gadget_current_limit_valid = false;
-	chip->fg_smb_measure_enabled = -1;
 	chip->fg_soc_override = -1;
 	chip->temp_zone = PM8150B_TEMP_NORMAL;
 	chip->charge_start_threshold = 0;
@@ -5142,6 +5104,21 @@ static int pm8150b_probe(struct platform_device *pdev)
 				     "Failed to clamp battery charging limits\n");
 	chip->policy_fcc_ua = chip->applied_fcc_ua;
 
+	chip->parallel_uncertain = true;
+	ret = pm8150b_disable_parallel(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret, "Failed to disable parallel charger\n");
+	ret = pm8150b_configure_recharge(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret,
+				     "Failed to configure automatic recharge\n");
+	ret = pm8150b_init_protocols(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret, "Failed to initialize USB input\n");
+	ret = pm8150b_read_aicl_thresholds(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret, "Failed to read AICL thresholds\n");
+
 	chip->battery = devm_power_supply_register(chip->dev,
 						   &pm8150b_battery_desc,
 						   &config);
@@ -5149,23 +5126,24 @@ static int pm8150b_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, PTR_ERR(chip->battery),
 				     "Failed to register battery power_supply\n");
 
-	chip->parallel_uncertain = true;
-	ret = pm8150b_disable_parallel(chip);
-	if (ret)
-		return dev_err_probe(chip->dev, ret, "Failed to disable parallel charger\n");
-
 	ret = pm8150b_init_wireless(pdev, chip);
 	if (ret)
 		return ret;
 
 	/*
 	 * Register the stop action after all power supplies (including
-	 * chip->wireless) so devm LIFO teardown cancels policy_work before any
-	 * power_supply is unregistered.
+	 * chip->wireless) and before enabling the charger watchdog so devm
+	 * LIFO teardown always disables safety timers and cancels policy_work
+	 * before any power_supply is unregistered.
 	 */
 	ret = devm_add_action_or_reset(chip->dev, pm8150b_stop, chip);
 	if (ret)
 		return ret;
+
+	ret = pm8150b_enable_safety(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret,
+				     "Failed to enable charger safety configuration\n");
 
 	ret = pm8150b_request_irq(pdev, "chg-state-change",
 				  pm8150b_charge_state_irq, chip->alphaplus);
@@ -5215,21 +5193,6 @@ static int pm8150b_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = pm8150b_enable_safety(chip);
-	if (ret)
-		return dev_err_probe(chip->dev, ret,
-				     "Failed to enable charger safety configuration\n");
-	ret = pm8150b_configure_recharge(chip);
-	if (ret)
-		return dev_err_probe(chip->dev, ret,
-				     "Failed to configure automatic recharge\n");
-	ret = pm8150b_init_protocols(chip);
-	if (ret)
-		return dev_err_probe(chip->dev, ret, "Failed to initialize USB input\n");
-	ret = pm8150b_read_aicl_thresholds(chip);
-	if (ret)
-		return dev_err_probe(chip->dev, ret, "Failed to read AICL thresholds\n");
-
 	chip->psy_nb.notifier_call = pm8150b_typec_notifier;
 	ret = power_supply_reg_notifier(&chip->psy_nb);
 	if (ret)
@@ -5272,7 +5235,7 @@ static int pm8150b_prepare(struct device *dev)
 
 	mutex_lock(&chip->usb_lock);
 	chip->policy_pending = false;
-	chip->suspended = true;
+	WRITE_ONCE(chip->suspended, true);
 	mutex_unlock(&chip->usb_lock);
 	cancel_work_sync(&chip->fg_esr_work);
 	/* Relax in case fg_esr_alarm armed the wakeup source right before cancel. */
@@ -5288,7 +5251,7 @@ static void pm8150b_complete(struct device *dev)
 	bool run_policy = false;
 
 	mutex_lock(&chip->usb_lock);
-	chip->suspended = false;
+	WRITE_ONCE(chip->suspended, false);
 	if (!chip->shutting_down) {
 		if (chip->fg_esr_fast && ktime_get_boottime() >= chip->fg_esr_deadline)
 			schedule_work(&chip->fg_esr_work);
