@@ -128,6 +128,12 @@ properties:
     description: When set core will filter LFPS reception.
     type: boolean
 
+  snps,usb31-short-u3-exit-quirk:
+    description:
+      Shorten the U3 exit LFPS response timers on DWC_usb31 1.70a to avoid
+      interoperability issues with link partners.
+    type: boolean
+
   snps,rx_detect_poll_quirk:
     description:
       when set core will disable a 400us delay to start Polling LFPS after
