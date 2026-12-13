@@ -180,6 +180,7 @@
 #define DWC3_OEVTEN		0xcc0C
 #define DWC3_OSTS		0xcc10
 
+#define DWC31_LU3LFPSRXTIM(n)	(0xd010 + ((n) * 0x80))
 #define DWC3_LLUCTL(n)		(0xd024 + ((n) * 0x80))
 
 /* Bit fields */
@@ -675,6 +676,10 @@
 #define DWC3_OSTS_VBUSVLD		BIT(1)
 #define DWC3_OSTS_CONIDSTS		BIT(0)
 
+/* DWC31 U3 LFPS RX Timing Register */
+#define DWC31_LU3LFPSRXTIM_GEN2_EXIT_RSP	GENMASK(23, 16)
+#define DWC31_LU3LFPSRXTIM_GEN1_EXIT_RSP	GENMASK(7, 0)
+
 /* Force Gen1 speed on Gen2 link */
 #define DWC3_LLUCTL_FORCE_GEN1		BIT(10)
 
@@ -1145,6 +1150,7 @@ struct dwc3_glue_ops {
  * @del_p1p2p3_quirk: set if we enable delay p1p2p3 quirk
  * @del_phy_power_chg_quirk: set if we enable delay phy power change quirk
  * @lfps_filter_quirk: set if we enable LFPS filter quirk
+ * @usb31_short_u3_exit_quirk: shorten the U3 LFPS response timers on DWC_usb31 1.70a
  * @rx_detect_poll_quirk: set if we enable rx_detect to polling lfps quirk
  * @dis_u3_susphy_quirk: set if we disable usb3 suspend phy
  * @dis_u2_susphy_quirk: set if we disable usb2 suspend phy
@@ -1417,6 +1423,7 @@ struct dwc3 {
 	unsigned                del_p1p2p3_quirk:1;
 	unsigned		del_phy_power_chg_quirk:1;
 	unsigned		lfps_filter_quirk:1;
+	unsigned		usb31_short_u3_exit_quirk:1;
 	unsigned		rx_detect_poll_quirk:1;
 	unsigned		dis_u3_susphy_quirk:1;
 	unsigned		dis_u2_susphy_quirk:1;

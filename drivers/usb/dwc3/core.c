@@ -136,6 +136,30 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
 }
 EXPORT_SYMBOL_GPL(dwc3_enable_susphy);
 
+static void dwc3_configure_u3_exit_timing(struct dwc3 *dwc)
+{
+	u32 reg;
+	int i;
+
+	if (!dwc->usb31_short_u3_exit_quirk || !DWC3_VER_IS(DWC31, 170A))
+		return;
+
+	/* Use the shorter response timers required by some link partners. */
+	for (i = 0; i < dwc->num_usb3_ports; i++) {
+		u32 offset = DWC31_LU3LFPSRXTIM(i);
+
+		if (offset - DWC3_GLOBALS_REGS_START + sizeof(u32) > dwc->regs_size)
+			break;
+
+		reg = dwc3_readl(dwc, offset);
+		reg &= ~(DWC31_LU3LFPSRXTIM_GEN2_EXIT_RSP |
+			 DWC31_LU3LFPSRXTIM_GEN1_EXIT_RSP);
+		reg |= FIELD_PREP(DWC31_LU3LFPSRXTIM_GEN2_EXIT_RSP, 6) |
+		       FIELD_PREP(DWC31_LU3LFPSRXTIM_GEN1_EXIT_RSP, 5);
+		dwc3_writel(dwc, offset, reg);
+	}
+}
+
 void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 {
 	unsigned int hw_mode;
@@ -259,6 +283,8 @@ static void __dwc3_set_mode(struct work_struct *work)
 				reg |= DWC3_GUCTL3_SPLITDISABLE;
 				dwc3_writel(dwc, DWC3_GUCTL3, reg);
 			}
+
+			dwc3_configure_u3_exit_timing(dwc);
 		}
 		break;
 	case DWC3_GCTL_PRTCAP_DEVICE:
@@ -377,6 +403,8 @@ done:
 	 */
 	if (DWC3_VER_IS_WITHIN(DWC31, ANY, 180A))
 		msleep(50);
+
+	dwc3_configure_u3_exit_timing(dwc);
 
 	return 0;
 }
@@ -1657,6 +1685,8 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
 		ret = dwc3_host_init(dwc);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to initialize host\n");
+
+		dwc3_configure_u3_exit_timing(dwc);
 		break;
 	case USB_DR_MODE_OTG:
 		INIT_WORK(&dwc->drd_work, __dwc3_set_mode);
@@ -1834,6 +1864,8 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 				"snps,del_phy_power_chg_quirk");
 	dwc->lfps_filter_quirk = device_property_read_bool(dev,
 				"snps,lfps_filter_quirk");
+	dwc->usb31_short_u3_exit_quirk = device_property_read_bool(dev,
+				"snps,usb31-short-u3-exit-quirk");
 	dwc->rx_detect_poll_quirk = device_property_read_bool(dev,
 				"snps,rx_detect_poll_quirk");
 	dwc->dis_u3_susphy_quirk = device_property_read_bool(dev,
