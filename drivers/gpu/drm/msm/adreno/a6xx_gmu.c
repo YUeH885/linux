@@ -1128,6 +1128,7 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct msm_gpu *gpu = &adreno_gpu->base;
+	bool gx_on;
 
 	/*
 	 * Turn off keep alive that might have been enabled by the hang
@@ -1162,10 +1163,13 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	/* Halt the gmu cm3 core */
 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
 
-	adreno_gpu->funcs->bus_halt(adreno_gpu, true);
+	/* A640 slumber may have already powered off GX. */
+	gx_on = !adreno_is_a640(adreno_gpu) || adreno_gpu->funcs->gx_is_on(adreno_gpu);
+	adreno_gpu->funcs->bus_halt(adreno_gpu, gx_on);
 
 	/* Reset GPU core blocks */
-	a6xx_gpu_sw_reset(gpu, true);
+	if (gx_on)
+		a6xx_gpu_sw_reset(gpu, true);
 
 	a6xx_rpmh_stop(gmu);
 }
@@ -1420,6 +1424,9 @@ static void a6xx_gmu_shutdown(struct a6xx_gmu *gmu)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+	bool is_a640 = adreno_is_a640(adreno_gpu);
+	u32 busy_mask = A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS_GPUBUSYIGNAHB;
+	unsigned int timeout_us = 10000;
 	u32 val;
 	int ret;
 
@@ -1451,23 +1458,21 @@ static void a6xx_gmu_shutdown(struct a6xx_gmu *gmu)
 	if (ret)
 		goto force_off;
 
-	ret = gmu_poll_timeout(gmu,
-		REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS, val,
-		!(val & A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS_GPUBUSYIGNAHB),
-		100, 10000);
+	/* The A640 GMU can still be busy after the GPU goes idle. */
+	if (is_a640) {
+		busy_mask = A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS_CXGXCPUBUSYIGNAHB;
+		timeout_us = 100000;
+	}
 
-	/*
-	 * Let the user know we failed to slumber but don't worry too
-	 * much because we are powering down anyway
-	 */
-
-	if (ret)
+	ret = gmu_poll_timeout(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS,
+			       val, !(val & busy_mask), 100, timeout_us);
+	if (ret) {
 		DRM_DEV_ERROR(gmu->dev,
-			"Unable to slumber GMU: status = 0%x/0%x\n",
-			gmu_read(gmu,
-				REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS),
-			gmu_read(gmu,
-				REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS2));
+			      "Unable to slumber GMU: status = %#x/%#x\n", val,
+			      gmu_read(gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS2));
+		if (is_a640)
+			goto force_off;
+	}
 
 	/* Turn off HFI */
 	a6xx_hfi_stop(gmu);
