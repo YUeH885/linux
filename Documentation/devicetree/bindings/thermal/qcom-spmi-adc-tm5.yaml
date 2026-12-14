@@ -23,6 +23,8 @@ properties:
   interrupts:
     maxItems: 1
 
+  wakeup-source: true
+
   "#thermal-sensor-cells":
     const: 1
 
