@@ -21,6 +21,7 @@ struct qcom_q6v5 {
 	struct qmp *qmp;
 
 	struct icc_path *path;
+	u32 interconnect_peak_bw;
 
 	unsigned stop_bit;
 
