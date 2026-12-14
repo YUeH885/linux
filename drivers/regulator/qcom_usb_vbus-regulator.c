@@ -15,10 +15,18 @@
 
 #define CMD_OTG				0x40
 #define OTG_EN				BIT(0)
+#define FAST_ROLE_SWAP_CMD		BIT(1)
+#define FSW_SEL				0x50
+#define FSW_OTG_800_KHZ			0x0b
 #define OTG_CURRENT_LIMIT_CFG		0x52
 #define OTG_CURRENT_LIMIT_MASK		GENMASK(2, 0)
 #define OTG_CFG				0x53
 #define OTG_EN_SRC_CFG			BIT(1)
+#define OTG_FAULT_CONDITION_CFG		0x56
+#define USBIN_MID_COMP_FAULT_EN		BIT(5)
+#define USBIN_COLLAPSE_FAULT_EN		BIT(4)
+#define USBIN_OTG_FAULTS		(USBIN_MID_COMP_FAULT_EN | \
+					 USBIN_COLLAPSE_FAULT_EN)
 
 #define PM4125_VBOOST_EN		0x50
 #define PM4125_VBOOST_SEL		0x52
@@ -56,6 +64,88 @@ static const struct regulator_ops qcom_usb_vbus_reg_ops = {
 	.get_current_limit = regulator_get_current_limit_regmap,
 	.set_current_limit = regulator_set_current_limit_regmap,
 };
+
+static int alphaplus_vbus_configure_faults(struct regmap *regmap,
+					  unsigned int base, bool sourcing)
+{
+	/* USBIN faults describe the input path and are suppressed during OTG. */
+	return regmap_assign_bits(regmap, base + OTG_FAULT_CONDITION_CFG,
+				  USBIN_OTG_FAULTS, !sourcing);
+}
+
+static int alphaplus_vbus_set(struct regulator_dev *rdev, bool enable)
+{
+	struct regmap *regmap = rdev_get_regmap(rdev);
+	unsigned int cmd_otg = rdev->desc->enable_reg;
+	unsigned int base = cmd_otg - CMD_OTG;
+	int ret;
+
+	if (enable) {
+		ret = regmap_write(regmap, base + FSW_SEL, FSW_OTG_800_KHZ);
+		if (ret)
+			return ret;
+		ret = alphaplus_vbus_configure_faults(regmap, base, true);
+		if (ret)
+			return ret;
+	}
+
+	/* LG uses the fast role swap slew rate when sourcing VBUS. */
+	ret = regmap_assign_bits(regmap, cmd_otg, OTG_EN | FAST_ROLE_SWAP_CMD,
+				 enable);
+	if (ret) {
+		if (enable)
+			alphaplus_vbus_configure_faults(regmap, base, false);
+		return ret;
+	}
+
+	ret = regmap_assign_bits(regmap, base + OTG_CFG, OTG_EN_SRC_CFG, enable);
+	if (ret)
+		dev_warn(rdev_get_dev(rdev), "Failed to set OTG enable source: %d\n", ret);
+	if (!enable) {
+		ret = alphaplus_vbus_configure_faults(regmap, base, false);
+		if (ret)
+			dev_warn(rdev_get_dev(rdev),
+				 "Failed to restore OTG fault detection: %d\n", ret);
+	}
+
+	return 0;
+}
+
+static int alphaplus_vbus_enable(struct regulator_dev *rdev)
+{
+	return alphaplus_vbus_set(rdev, true);
+}
+
+static int alphaplus_vbus_disable(struct regulator_dev *rdev)
+{
+	return alphaplus_vbus_set(rdev, false);
+}
+
+static const struct regulator_ops alphaplus_vbus_ops = {
+	.enable = alphaplus_vbus_enable,
+	.disable = alphaplus_vbus_disable,
+	.is_enabled = regulator_is_enabled_regmap,
+	.get_current_limit = regulator_get_current_limit_regmap,
+	.set_current_limit = regulator_set_current_limit_regmap,
+};
+
+static int alphaplus_vbus_init(struct regmap *regmap, unsigned int base)
+{
+	unsigned int cmd;
+	int ret;
+
+	ret = regmap_read(regmap, base + CMD_OTG, &cmd);
+	if (ret)
+		return ret;
+	ret = alphaplus_vbus_configure_faults(regmap, base, cmd & OTG_EN);
+	if (ret || (cmd & OTG_EN))
+		return ret;
+
+	ret = regmap_clear_bits(regmap, base + CMD_OTG, FAST_ROLE_SWAP_CMD);
+	if (ret)
+		return ret;
+	return regmap_clear_bits(regmap, base + OTG_CFG, OTG_EN_SRC_CFG);
+}
 
 static const struct qcom_usb_vbus_reg_data pm8150b_data = {
 	.cmd_otg = CMD_OTG,
@@ -126,6 +216,15 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 	rdesc->type = REGULATOR_VOLTAGE;
 	rdesc->enable_reg = base + data->cmd_otg;
 	rdesc->enable_mask = OTG_EN;
+	if (data == &pm8150b_data && of_machine_is_compatible("lg,alphaplus")) {
+		ret = alphaplus_vbus_init(regmap, base);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to initialize OTG\n");
+		rdesc->ops = &alphaplus_vbus_ops;
+	} else {
+		/* Disable HW logic for VBUS enable. */
+		regmap_clear_bits(regmap, base + data->otg_cfg, data->otg_en_src_cfg);
+	}
 
 	if (data->curr_table) {
 		rdesc->curr_table = data->curr_table;
@@ -156,9 +255,6 @@ static int qcom_usb_vbus_regulator_probe(struct platform_device *pdev)
 		dev_err(dev, "not able to register vbus reg %d\n", ret);
 		return ret;
 	}
-
-	/* Disable HW logic for VBUS enable */
-	regmap_update_bits(regmap, base + data->otg_cfg, data->otg_en_src_cfg, 0);
 
 	return 0;
 }
