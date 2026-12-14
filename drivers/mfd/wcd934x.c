@@ -38,10 +38,12 @@ static const struct mfd_cell wcd934x_devices[] = {
 	}, {
 		.name = "wcd934x-gpio",
 		.of_compatible = "qcom,wcd9340-gpio",
-	}, {
-		.name = "wcd934x-soundwire",
-		.of_compatible = "qcom,soundwire-v1.3.0",
 	},
+};
+
+static const struct mfd_cell wcd934x_soundwire = {
+	.name = "wcd934x-soundwire",
+	.of_compatible = "qcom,soundwire-v1.3.0",
 };
 
 static const struct regmap_irq wcd934x_irqs[] = {
@@ -157,6 +159,7 @@ static int wcd934x_bring_up(struct wcd934x_ddata *ddata)
 static int wcd934x_slim_status_up(struct slim_device *sdev)
 {
 	struct device *dev = &sdev->dev;
+	struct device_node *swr __free(device_node) = NULL;
 	struct wcd934x_ddata *ddata;
 	int ret;
 
@@ -186,12 +189,22 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 	ret = mfd_add_devices(dev, PLATFORM_DEVID_AUTO, wcd934x_devices,
 			      ARRAY_SIZE(wcd934x_devices), NULL, 0, NULL);
 	if (ret) {
-		dev_err(dev, "Failed to add child devices: err = %d\n",
-			ret);
+		dev_err(dev, "Failed to add child devices: err = %d\n", ret);
 		return ret;
 	}
 
-	return ret;
+	swr = of_get_compatible_child(dev->of_node, wcd934x_soundwire.of_compatible);
+	if (of_device_is_available(swr)) {
+		ret = mfd_add_devices(dev, PLATFORM_DEVID_AUTO, &wcd934x_soundwire,
+				      1, NULL, 0, NULL);
+		if (ret) {
+			mfd_remove_devices(dev);
+			dev_err(dev, "Failed to add SoundWire child: err = %d\n", ret);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 static int wcd934x_slim_status(struct slim_device *sdev,
