@@ -23,6 +23,7 @@
 #include "wcd-clsh-v2.h"
 #include "wcd-common.h"
 #include "wcd-mbhc-v2.h"
+#include "wcd934x.h"
 
 #include <dt-bindings/sound/qcom,wcd934x.h>
 
@@ -203,7 +204,15 @@
 
 #define WCD934X_INTERPOLATOR_MIX2(id)			\
 	{"RX INT" #id " MIX2", NULL, "RX INT" #id " SEC MIX"}, \
-	{"RX INT" #id " MIX2", NULL, "RX INT" #id " MIX2 INP"}
+	{"RX INT" #id " MIX2", NULL, "RX INT" #id " MIX2 INP"}, \
+	{"RX INT" #id " MIX2 INP", "SRC0", "SRC0"}, \
+	{"RX INT" #id " MIX2 INP", "SRC1", "SRC1"}, \
+	{"RX INT" #id " MIX2 INP", NULL, "INT" #id "_CLK"}
+
+#define WCD934X_SIDETONE_MUX(id) \
+	SND_SOC_DAPM_MUX("RX INT" #id " MIX2 INP", \
+			 WCD934X_CDC_RX0_RX_PATH_CFG1 + (id) * WCD934X_RX_PATH_CTL_OFFSET, \
+			 4, 0, &rx_int##id##_mix2_inp_mux)
 
 #define WCD934X_SLIM_RX_AIF_PATH(id)	\
 	{"SLIM RX"#id" MUX", "AIF1_PB", "AIF1 PB"},	\
@@ -2450,12 +2459,15 @@ static int wcd934x_mbhc_request_micbias(struct snd_soc_component *component,
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	int ret;
 
-	if (req == MICB_ENABLE)
-		__wcd934x_cdc_mclk_enable(wcd, true);
+	if (req == MICB_ENABLE) {
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+	}
 
 	ret = wcd934x_micbias_control(component, micb_num, req, false);
 
-	if (req == MICB_DISABLE)
+	if (req == MICB_DISABLE || (req == MICB_ENABLE && ret))
 		__wcd934x_cdc_mclk_enable(wcd, false);
 
 	return ret;
@@ -2977,6 +2989,8 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 		return;
 
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc = NULL;
+	wcd->mbhc_started = false;
 }
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
@@ -5276,24 +5290,12 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			     NULL, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER_E("RX INT8 CHAIN", SND_SOC_NOPM, 0, 0,
 			     NULL, 0, NULL, 0),
-	SND_SOC_DAPM_MUX_E("RX INT0 MIX2 INP", WCD934X_CDC_RX0_RX_PATH_CFG0, 4,
-			   0,  &rx_int0_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT1 MIX2 INP", WCD934X_CDC_RX1_RX_PATH_CFG0, 4,
-			   0, &rx_int1_mix2_inp_mux,  NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT2 MIX2 INP", WCD934X_CDC_RX2_RX_PATH_CFG0, 4,
-			   0, &rx_int2_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT3 MIX2 INP", WCD934X_CDC_RX3_RX_PATH_CFG0, 4,
-			   0, &rx_int3_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT4 MIX2 INP", WCD934X_CDC_RX4_RX_PATH_CFG0, 4,
-			   0, &rx_int4_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_MUX_E("RX INT7 MIX2 INP", WCD934X_CDC_RX7_RX_PATH_CFG0, 4,
-			   0, &rx_int7_mix2_inp_mux, NULL,
-			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	WCD934X_SIDETONE_MUX(0),
+	WCD934X_SIDETONE_MUX(1),
+	WCD934X_SIDETONE_MUX(2),
+	WCD934X_SIDETONE_MUX(3),
+	WCD934X_SIDETONE_MUX(4),
+	WCD934X_SIDETONE_MUX(7),
 
 	SND_SOC_DAPM_MUX("IIR0 INP0 MUX", SND_SOC_NOPM, 0, 0, &iir0_inp0_mux),
 	SND_SOC_DAPM_MUX("IIR0 INP1 MUX", SND_SOC_NOPM, 0, 0, &iir0_inp1_mux),
@@ -5713,6 +5715,10 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	WCD934X_SLIM_TX_AIF_PATH(6),
 	WCD934X_SLIM_TX_AIF_PATH(7),
 	WCD934X_SLIM_TX_AIF_PATH(8),
+	WCD934X_SLIM_TX_AIF_PATH(9),
+	WCD934X_SLIM_TX_AIF_PATH(10),
+	WCD934X_SLIM_TX_AIF_PATH(11),
+	WCD934X_SLIM_TX_AIF_PATH(13),
 
 	WCD934X_ADC_MUX(0),
 	WCD934X_ADC_MUX(1),
@@ -5733,6 +5739,19 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	{"CDC_IF TX6 MUX", "DEC6", "ADC MUX6"},
 	{"CDC_IF TX7 MUX", "DEC7", "ADC MUX7"},
 	{"CDC_IF TX8 MUX", "DEC8", "ADC MUX8"},
+	{"CDC_IF TX9 MUX", "DEC7", "ADC MUX7"},
+	{"CDC_IF TX10 MUX", "DEC6", "ADC MUX6"},
+
+	{"CDC_IF TX11 MUX", "DEC_0_5", "CDC_IF TX11 INP1 MUX"},
+	{"CDC_IF TX11 INP1 MUX", "DEC0", "ADC MUX0"},
+	{"CDC_IF TX11 INP1 MUX", "DEC1", "ADC MUX1"},
+	{"CDC_IF TX11 INP1 MUX", "DEC2", "ADC MUX2"},
+	{"CDC_IF TX11 INP1 MUX", "DEC3", "ADC MUX3"},
+	{"CDC_IF TX11 INP1 MUX", "DEC4", "ADC MUX4"},
+	{"CDC_IF TX11 INP1 MUX", "DEC5", "ADC MUX5"},
+
+	{"CDC_IF TX13 MUX", "CDC_DEC_5", "CDC_IF TX13 INP1 MUX"},
+	{"CDC_IF TX13 INP1 MUX", "DEC5", "ADC MUX5"},
 
 	{"AMIC4_5 SEL", "AMIC4", "AMIC4"},
 	{"AMIC4_5 SEL", "AMIC5", "AMIC5"},
@@ -5767,14 +5786,30 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 
 	if (jack && !wcd->mbhc_started) {
 		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
-		wcd->mbhc_started = true;
-	} else if (wcd->mbhc_started) {
+		if (!ret)
+			wcd->mbhc_started = true;
+	} else if (!jack && wcd->mbhc_started) {
 		wcd_mbhc_stop(wcd->mbhc);
 		wcd->mbhc_started = false;
 	}
-
 	return ret;
 }
+
+int wcd934x_get_impedance(struct snd_soc_component *component, u32 *left,
+			  u32 *right)
+{
+	struct wcd934x_codec *wcd;
+
+	if (!component || !left || !right)
+		return -EINVAL;
+
+	wcd = dev_get_drvdata(component->dev);
+	if (!wcd->mbhc)
+		return -ENODEV;
+
+	return wcd_mbhc_get_impedance(wcd->mbhc, left, right);
+}
+EXPORT_SYMBOL_GPL(wcd934x_get_impedance);
 
 static const struct snd_soc_component_driver wcd934x_component_drv = {
 	.probe = wcd934x_comp_probe,
@@ -5832,6 +5867,9 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	cfg->linein_th = 5000;
 	cfg->hs_thr = 1700;
 	cfg->hph_thr = 50;
+	cfg->report_mechanical_before_impedance =
+		of_property_read_bool(dev->of_node,
+				      "qcom,report-mechanical-before-impedance");
 
 	wcd_dt_parse_mbhc_data(dev, cfg);
 
