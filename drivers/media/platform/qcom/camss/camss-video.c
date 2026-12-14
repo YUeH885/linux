@@ -146,6 +146,132 @@ static int video_queue_setup(struct vb2_queue *q,
 	return 0;
 }
 
+static int camss_request_config(struct camss_buffer *buffer, bool update)
+{
+	struct vb2_buffer *vb = &buffer->vb.vb2_buf;
+	struct camss_video *video = vb2_get_drv_priv(vb->vb2_queue);
+	struct v4l2_ctrl_handler *handler;
+	struct v4l2_ctrl_ref *ref;
+	int ret = -ENOENT;
+
+	handler = v4l2_ctrl_request_hdl_find(vb->request, video->request_controls);
+	if (!handler)
+		return ret;
+	mutex_lock(handler->lock);
+	if (!update)
+		buffer->ife_crop_valid = false;
+	list_for_each_entry(ref, &handler->ctrl_refs, node) {
+		if (!ref->p_req_valid)
+			continue;
+		if (ref->ctrl->id == V4L2_CID_QCOM_CAMSS_IFE_CONFIG) {
+			if (ref->p_req_array_enomem) {
+				ret = -ENOMEM;
+				break;
+			}
+			if (update)
+				memcpy(ref->p_req.p, &buffer->ife, sizeof(buffer->ife));
+			else
+				memcpy(&buffer->ife, ref->p_req.p, sizeof(buffer->ife));
+			ret = 0;
+		} else if (!update && ref->ctrl->id == V4L2_CID_QCOM_CAMSS_IFE_CROP) {
+			if (ref->p_req_array_enomem) {
+				ret = -ENOMEM;
+				break;
+			}
+			memcpy(&buffer->ife_crop, ref->p_req.p, sizeof(buffer->ife_crop));
+			buffer->ife_crop_valid = true;
+		} else if (!update) {
+			ret = -EINVAL;
+			break;
+		}
+	}
+	mutex_unlock(handler->lock);
+	v4l2_ctrl_request_hdl_put(handler);
+	return ret;
+}
+
+int camss_video_request_validate(struct media_request *request)
+{
+	struct media_request_object *object;
+	struct camss_buffer *buffer = NULL;
+	struct camss_video *video;
+	int ret;
+
+	if (vb2_request_buffer_cnt(request) != 1)
+		return -EINVAL;
+	list_for_each_entry(object, &request->objects, list) {
+		if (vb2_request_object_is_buffer(object)) {
+			struct vb2_buffer *vb = container_of(object, struct vb2_buffer, req_obj);
+
+			buffer = container_of(to_vb2_v4l2_buffer(vb), struct camss_buffer, vb);
+		}
+	}
+	if (!buffer)
+		return -EINVAL;
+	video = vb2_get_drv_priv(buffer->vb.vb2_buf.vb2_queue);
+	if (!video->request_controls || !video->ops->prepare_request)
+		return -EINVAL;
+	ret = camss_request_config(buffer, false);
+	if (ret)
+		return ret;
+	ret = video->ops->prepare_request(video, buffer);
+	if (ret)
+		return ret;
+	buffer->sensor_applied = false;
+	buffer->ife_valid = true;
+	buffer->ife_applied = false;
+	buffer->request_completed = false;
+	return vb2_request_validate(request);
+}
+
+static void video_buf_request_complete(struct vb2_buffer *vb)
+{
+	struct camss_buffer *buffer = container_of(to_vb2_v4l2_buffer(vb),
+						   struct camss_buffer, vb);
+	struct camss_video *video = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb->request && !buffer->request_completed) {
+		v4l2_ctrl_request_complete(vb->request, buffer->sensor_controls);
+		v4l2_ctrl_request_complete(vb->request, video->request_controls);
+		buffer->request_completed = true;
+	}
+}
+
+static void camss_buffer_complete_work(struct work_struct *work)
+{
+	struct camss_buffer *buffer = container_of(work, struct camss_buffer, complete_work);
+	struct vb2_buffer *vb = &buffer->vb.vb2_buf;
+
+	if (buffer->completion_state == VB2_BUF_STATE_DONE)
+		WARN_ON(camss_request_config(buffer, true));
+	video_buf_request_complete(vb);
+	vb2_buffer_done(vb, buffer->completion_state);
+}
+
+void camss_buffer_done(struct camss_buffer *buffer, enum vb2_buffer_state state)
+{
+	struct vb2_buffer *vb = &buffer->vb.vb2_buf;
+	struct camss_video *video;
+
+	if (buffer->dummy)
+		return;
+	video = vb2_get_drv_priv(vb->vb2_queue);
+	if (vb->request && state != VB2_BUF_STATE_QUEUED) {
+		buffer->completion_state = state;
+		queue_work(video->request_wq, &buffer->complete_work);
+	} else {
+		vb2_buffer_done(vb, state);
+	}
+}
+
+static void camss_sensor_work(struct work_struct *work)
+{
+	struct camss_buffer *buffer = container_of(work, struct camss_buffer, sensor_work);
+	struct camss_video *video = vb2_get_drv_priv(buffer->vb.vb2_buf.vb2_queue);
+
+	video->ops->apply_sensor(video, buffer);
+}
+
 static int video_buf_init(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
@@ -157,6 +283,8 @@ static int video_buf_init(struct vb2_buffer *vb)
 	struct sg_table *sgt;
 	unsigned int i;
 
+	INIT_WORK(&buffer->complete_work, camss_buffer_complete_work);
+	INIT_WORK(&buffer->sensor_work, camss_sensor_work);
 	for (i = 0; i < format->num_planes; i++) {
 		sgt = vb2_dma_sg_plane_desc(vb, i);
 		if (!sgt)
@@ -203,7 +331,14 @@ static void video_buf_queue(struct vb2_buffer *vb)
 	struct camss_buffer *buffer = container_of(vbuf, struct camss_buffer,
 						   vb);
 
-	video->ops->queue_buffer(video, buffer);
+	if (!vb->request)
+		buffer->ife_valid = false;
+	mutex_lock(&video->camss->stream_lock);
+	if (video->vb2_q.error)
+		camss_buffer_done(buffer, VB2_BUF_STATE_ERROR);
+	else
+		video->ops->queue_buffer(video, buffer);
+	mutex_unlock(&video->camss->stream_lock);
 }
 
 static int video_check_format(struct camss_video *video)
@@ -234,110 +369,218 @@ static int video_check_format(struct camss_video *video)
 	return 0;
 }
 
-static int video_prepare_streaming(struct vb2_queue *q)
+int camss_video_power_get(struct camss_video *video)
 {
-	struct camss_video *video = vb2_get_drv_priv(q);
-	struct video_device *vdev = &video->vdev;
 	int ret;
 
-	ret = v4l2_pipeline_pm_get(&vdev->entity);
-	if (ret < 0) {
+	lockdep_assert_held(&video->camss->stream_lock);
+	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
+	if (ret < 0)
 		dev_err(video->camss->dev, "Failed to power up pipeline: %d\n",
 			ret);
-	}
-
+	else
+		video->pipeline_powered = true;
 	return ret;
 }
 
-static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+void camss_video_power_put(struct camss_video *video)
+{
+	lockdep_assert_held(&video->camss->stream_lock);
+	if (video->pipeline_powered) {
+		v4l2_pipeline_pm_put(&video->vdev.entity);
+		video->pipeline_powered = false;
+	}
+}
+
+static int video_prepare_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
+	int ret;
+
+	mutex_lock(&video->camss->stream_lock);
+	ret = camss_video_power_get(video);
+	mutex_unlock(&video->camss->stream_lock);
+	return ret;
+}
+
+static int video_disable_pipeline(struct camss_video *video,
+				  struct media_entity *failed)
+{
 	struct video_device *vdev = &video->vdev;
+	struct media_pipeline *pipe = video_device_pipeline(vdev);
+	struct media_entity *entity = &vdev->entity;
+	struct media_pad *pad;
+	struct v4l2_subdev *subdev;
+	struct media_pad *csid_pad = video->streaming_csid;
+	int ret, error = 0;
+
+	/* Stop feeding the write masters before returning their buffers. */
+	if (csid_pad) {
+		ret = msm_csid_set_port(csid_pad, false, pipe->start_count > 1);
+		if (ret) {
+			dev_err(video->camss->dev, "CSID port did not halt: %d\n", ret);
+			error = ret;
+		}
+		video->streaming_csid = NULL;
+	}
+
+	while (1) {
+		pad = media_entity_remote_source_pad_unique(entity);
+		if (IS_ERR(pad) || !is_media_entity_v4l2_subdev(pad->entity) ||
+		    pad->entity == failed)
+			break;
+
+		entity = pad->entity;
+		subdev = media_entity_to_v4l2_subdev(entity);
+		if (pad == csid_pad) {
+			if (pipe->start_count > 1)
+				break;
+			continue;
+		}
+
+		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+		if (ret && ret != -ENOIOCTLCMD) {
+			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+			if (!error)
+				error = ret;
+		}
+		if (entity->function == MEDIA_ENT_F_VID_MUX)
+			break;
+	}
+	return error;
+}
+
+int camss_video_start_pipeline(struct camss_video *video)
+{
+	struct video_device *vdev = &video->vdev;
+	struct media_pipeline *pipe;
 	struct media_entity *entity;
 	struct media_pad *pad;
 	struct v4l2_subdev *subdev;
 	int ret;
 
-	ret = video_device_pipeline_alloc_start(vdev);
+	lockdep_assert_held(&video->camss->stream_lock);
+	lockdep_assert_held(&video->camss->media_dev.graph_mutex);
+
+	WRITE_ONCE(video->requests_stopping, false);
+	if (video->request_controls) {
+		ret = video->ops->start_requests(video);
+		if (ret)
+			return ret;
+	}
+
+	pipe = video_device_pipeline(vdev);
+	if (!pipe)
+		pipe = &video->pipe;
+	ret = __video_device_pipeline_start(vdev, pipe);
 	if (ret < 0) {
 		dev_err(video->camss->dev, "Failed to start media pipeline: %d\n", ret);
-		goto flush_buffers;
+		return ret;
 	}
 
 	ret = video_check_format(video);
 	if (ret < 0)
-		goto error;
+		goto stop_pipeline;
 
+	/* Several outputs can share one CSID and its upstream subdevices. */
 	entity = &vdev->entity;
 	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
-
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		pad = media_entity_remote_source_pad_unique(entity);
+		if (IS_ERR(pad) || !is_media_entity_v4l2_subdev(pad->entity))
 			break;
 
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
+		if (video->camss->res->version == CAMSS_8150 &&
+		    subdev->grp_id == CSID_GRP_ID) {
+			ret = msm_csid_set_port(pad, true, pipe->start_count > 1);
+			if (ret)
+				goto error;
+			video->streaming_csid = pad;
+			if (pipe->start_count > 1)
+				break;
+			continue;
+		}
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto error;
+
+		if (entity->function == MEDIA_ENT_F_VID_MUX)
+			break;
 	}
 
+	video->pipeline_running = true;
 	return 0;
 
 error:
-	video_device_pipeline_stop(vdev);
+	video_disable_pipeline(video, entity);
+stop_pipeline:
+	__video_device_pipeline_stop(vdev);
+	return ret;
+}
 
-flush_buffers:
-	video->ops->flush_buffers(video, VB2_BUF_STATE_QUEUED);
+int camss_video_stop_pipeline(struct camss_video *video)
+{
+	int ret;
 
+	lockdep_assert_held(&video->camss->stream_lock);
+	lockdep_assert_held(&video->camss->media_dev.graph_mutex);
+	if (!video->pipeline_running)
+		return 0;
+
+	WRITE_ONCE(video->requests_stopping, true);
+	if (video->vb2_q.uses_requests)
+		flush_workqueue(video->request_wq);
+
+	ret = video_disable_pipeline(video, NULL);
+	__video_device_pipeline_stop(&video->vdev);
+	video->pipeline_running = false;
+	return ret;
+}
+
+void camss_video_flush_pipeline(struct camss_video *video, enum vb2_buffer_state state)
+{
+	lockdep_assert_held(&video->camss->stream_lock);
+	video->ops->flush_buffers(video, state);
+	if (video->request_controls)
+		video->ops->stop_requests(video);
+}
+
+static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct camss_video *video = vb2_get_drv_priv(q);
+	int ret;
+
+	mutex_lock(&video->camss->stream_lock);
+	mutex_lock(&video->camss->media_dev.graph_mutex);
+	ret = camss_video_start_pipeline(video);
+	mutex_unlock(&video->camss->media_dev.graph_mutex);
+	if (ret)
+		camss_video_flush_pipeline(video, VB2_BUF_STATE_QUEUED);
+	mutex_unlock(&video->camss->stream_lock);
 	return ret;
 }
 
 static void video_stop_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
-	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
-	int ret;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
-
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
-
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
-	}
-
-	video_device_pipeline_stop(vdev);
-
-	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
+	mutex_lock(&video->camss->stream_lock);
+	mutex_lock(&video->camss->media_dev.graph_mutex);
+	camss_video_stop_pipeline(video);
+	mutex_unlock(&video->camss->media_dev.graph_mutex);
+	camss_video_flush_pipeline(video, VB2_BUF_STATE_ERROR);
+	mutex_unlock(&video->camss->stream_lock);
 }
 
 static void video_unprepare_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
-	struct video_device *vdev = &video->vdev;
 
-	v4l2_pipeline_pm_put(&vdev->entity);
+	mutex_lock(&video->camss->stream_lock);
+	camss_video_power_put(video);
+	mutex_unlock(&video->camss->stream_lock);
 }
 
 static const struct vb2_ops msm_video_vb2_q_ops = {
@@ -345,6 +588,7 @@ static const struct vb2_ops msm_video_vb2_q_ops = {
 	.buf_init        = video_buf_init,
 	.buf_prepare     = video_buf_prepare,
 	.buf_queue       = video_buf_queue,
+	.buf_request_complete = video_buf_request_complete,
 	.prepare_streaming = video_prepare_streaming,
 	.start_streaming = video_start_streaming,
 	.stop_streaming  = video_stop_streaming,
@@ -468,21 +712,12 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 	struct v4l2_plane_pix_format *p;
 	u32 bytesperline[3] = { 0 };
 	u32 sizeimage[3] = { 0 };
+	u32 colorspace, ycbcr_enc, quantization, xfer_func;
 	u32 width, height;
 	u32 bpl, lines;
 	int i, j;
 
 	pix_mp = &f->fmt.pix_mp;
-
-	if (video->line_based)
-		for (i = 0; i < pix_mp->num_planes && i < 3; i++) {
-			p = &pix_mp->plane_fmt[i];
-			bytesperline[i] = clamp_t(u32, p->bytesperline,
-						  1, 65528);
-			sizeimage[i] = clamp_t(u32, p->sizeimage,
-					       bytesperline[i],
-					       bytesperline[i] * CAMSS_FRAME_MAX_HEIGHT_PIX);
-		}
 
 	for (j = 0; j < video->nformats; j++)
 		if (pix_mp->pixelformat == video->formats[j].pixelformat)
@@ -492,6 +727,22 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 		j = 0; /* default format */
 
 	fi = &video->formats[j];
+	if (video->line_based)
+		for (i = 0; i < min_t(unsigned int, pix_mp->num_planes, fi->planes); i++) {
+			p = &pix_mp->plane_fmt[i];
+			bytesperline[i] = clamp_t(u32, p->bytesperline,
+						  1, 65528);
+			sizeimage[i] = clamp_t(u32, p->sizeimage,
+					       bytesperline[i],
+					       bytesperline[i] * CAMSS_FRAME_MAX_HEIGHT_PIX /
+					       fi->vsub[i].numerator * fi->vsub[i].denominator);
+		}
+
+	colorspace = pix_mp->colorspace;
+	ycbcr_enc = pix_mp->ycbcr_enc;
+	quantization = pix_mp->quantization;
+	xfer_func = pix_mp->xfer_func;
+
 	width = pix_mp->width;
 	height = pix_mp->height;
 
@@ -502,7 +753,8 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 
 	pix_mp->pixelformat = fi->pixelformat;
 	pix_mp->width = clamp_t(u32, width, 1, CAMSS_FRAME_MAX_WIDTH);
-	pix_mp->height = clamp_t(u32, height, 1, CAMSS_FRAME_MAX_HEIGHT_RDI);
+	pix_mp->height = clamp_t(u32, height, 1, video->line_based ?
+				 CAMSS_FRAME_MAX_HEIGHT_PIX : CAMSS_FRAME_MAX_HEIGHT_RDI);
 	pix_mp->num_planes = fi->planes;
 	for (i = 0; i < pix_mp->num_planes; i++) {
 		bpl = pix_mp->width / fi->hsub[i].numerator *
@@ -514,12 +766,42 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 	}
 
 	pix_mp->field = V4L2_FIELD_NONE;
-	pix_mp->colorspace = V4L2_COLORSPACE_SRGB;
 	pix_mp->flags = 0;
-	pix_mp->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix_mp->colorspace);
-	pix_mp->quantization = V4L2_MAP_QUANTIZATION_DEFAULT(true,
-					pix_mp->colorspace, pix_mp->ycbcr_enc);
-	pix_mp->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix_mp->colorspace);
+	if (video->line_based && fi->pixelformat == V4L2_PIX_FMT_NV12) {
+		switch (colorspace) {
+		case V4L2_COLORSPACE_REC709:
+		case V4L2_COLORSPACE_SMPTE170M:
+		case V4L2_COLORSPACE_SRGB:
+			pix_mp->colorspace = colorspace;
+			break;
+		default:
+			pix_mp->colorspace = V4L2_COLORSPACE_SRGB;
+			break;
+		}
+		if (ycbcr_enc == V4L2_YCBCR_ENC_601 ||
+		    ycbcr_enc == V4L2_YCBCR_ENC_709)
+			pix_mp->ycbcr_enc = ycbcr_enc;
+		else
+			pix_mp->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix_mp->colorspace);
+		if (quantization == V4L2_QUANTIZATION_FULL_RANGE ||
+		    quantization == V4L2_QUANTIZATION_LIM_RANGE)
+			pix_mp->quantization = quantization;
+		else if (pix_mp->colorspace == V4L2_COLORSPACE_SRGB)
+			pix_mp->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		else
+			pix_mp->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+		if (xfer_func == V4L2_XFER_FUNC_SRGB ||
+		    xfer_func == V4L2_XFER_FUNC_709)
+			pix_mp->xfer_func = xfer_func;
+		else
+			pix_mp->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix_mp->colorspace);
+	} else {
+		pix_mp->colorspace = V4L2_COLORSPACE_SRGB;
+		pix_mp->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix_mp->colorspace);
+		pix_mp->quantization = V4L2_MAP_QUANTIZATION_DEFAULT(true,
+						pix_mp->colorspace, pix_mp->ycbcr_enc);
+		pix_mp->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix_mp->colorspace);
+	}
 
 	if (video->line_based)
 		for (i = 0; i < pix_mp->num_planes; i++) {
@@ -528,7 +810,8 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 						  1, 65528);
 			p->sizeimage = clamp_t(u32, p->sizeimage,
 					       p->bytesperline,
-					       p->bytesperline * CAMSS_FRAME_MAX_HEIGHT_PIX);
+					       p->bytesperline * CAMSS_FRAME_MAX_HEIGHT_PIX /
+					       fi->vsub[i].numerator * fi->vsub[i].denominator);
 			lines = p->sizeimage / p->bytesperline;
 
 			if (p->bytesperline < bytesperline[i])
@@ -592,6 +875,26 @@ static int video_s_input(struct file *file, void *fh, unsigned int input)
 	return input == 0 ? 0 : -EINVAL;
 }
 
+static long video_ioctl_default(struct file *file, void *fh, bool valid_prio,
+				unsigned int cmd, void *arg)
+{
+	struct camss_video *video = video_drvdata(file);
+
+	if (cmd == VIDIOC_QCOM_CAMSS_GET_STATS && video->ops->get_stats)
+		return video->ops->get_stats(video, arg);
+	if (cmd == VIDIOC_QCOM_CAMSS_GET_PDAF && video->ops->get_pdaf)
+		return video->ops->get_pdaf(video, arg);
+	if (cmd == VIDIOC_QCOM_CAMSS_GET_FRAME_SEQUENCE &&
+	    video->ops->get_frame_sequence)
+		return video->ops->get_frame_sequence(video, arg);
+
+	if (cmd == VIDIOC_QCOM_CAMSS_GET_REQUEST_SEQUENCE &&
+	    video->ops->get_request_sequence)
+		return video->ops->get_request_sequence(video, arg);
+
+	return -ENOTTY;
+}
+
 static const struct v4l2_ioctl_ops msm_vid_ioctl_ops = {
 	.vidioc_querycap		= video_querycap,
 	.vidioc_enum_fmt_vid_cap	= video_enum_fmt,
@@ -611,6 +914,7 @@ static const struct v4l2_ioctl_ops msm_vid_ioctl_ops = {
 	.vidioc_enum_input		= video_enum_input,
 	.vidioc_g_input			= video_g_input,
 	.vidioc_s_input			= video_s_input,
+	.vidioc_default			= video_ioctl_default,
 };
 
 /* -----------------------------------------------------------------------------
@@ -636,6 +940,8 @@ static void msm_video_release(struct video_device *vdev)
 	struct camss_video *video = video_get_drvdata(vdev);
 
 	media_entity_cleanup(&vdev->entity);
+	if (video->request_wq)
+		destroy_workqueue(video->request_wq);
 
 	mutex_destroy(&video->q_lock);
 	mutex_destroy(&video->lock);
@@ -707,6 +1013,16 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	q->buf_struct_size = sizeof(struct camss_buffer);
 	q->dev = video->camss->dev;
 	q->lock = &video->q_lock;
+	if (video->request_controls) {
+		q->supports_requests = true;
+		video->request_wq = alloc_ordered_workqueue("%s-requests",
+							    WQ_MEM_RECLAIM | WQ_HIGHPRI,
+							    name);
+		if (!video->request_wq) {
+			ret = -ENOMEM;
+			goto error_vb2_init;
+		}
+	}
 	ret = vb2_queue_init(q);
 	if (ret < 0) {
 		dev_err(v4l2_dev->dev, "Failed to init vb2 queue: %d\n", ret);
@@ -756,6 +1072,8 @@ error_video_register:
 	media_entity_cleanup(&vdev->entity);
 	mutex_destroy(&video->lock);
 error_vb2_init:
+	if (video->request_wq)
+		destroy_workqueue(video->request_wq);
 	mutex_destroy(&video->q_lock);
 
 	return ret;
