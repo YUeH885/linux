@@ -15,6 +15,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/thermal.h>
 
@@ -42,6 +45,7 @@
 #define ADC_TM5_NUM_BTM				0x0f
 
 #define ADC_TM5_ADC_DIG_PARAM			0x42
+#define ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK		GENMASK(3, 2)
 
 #define ADC_TM5_FAST_AVG_CTL			(ADC_TM5_ADC_DIG_PARAM + 1)
 #define ADC_TM5_FAST_AVG_EN				BIT(7)
@@ -376,12 +380,16 @@ static int adc_tm5_disable_channel(struct adc_tm5_channel *channel)
 {
 	struct adc_tm5_chip *chip = channel->chip;
 	unsigned int reg = ADC_TM5_M_EN(channel->channel);
+	int ret;
 
-	return adc_tm5_reg_update(chip, reg,
-				  ADC_TM5_M_MEAS_EN |
-				  ADC_TM5_M_HIGH_THR_INT_EN |
-				  ADC_TM5_M_LOW_THR_INT_EN,
-				  0);
+	mutex_lock(&chip->adc_mutex_lock);
+	ret = adc_tm5_reg_update(chip, reg,
+				 ADC_TM5_M_MEAS_EN |
+				 ADC_TM5_M_HIGH_THR_INT_EN |
+				 ADC_TM5_M_LOW_THR_INT_EN,
+				 0);
+	mutex_unlock(&chip->adc_mutex_lock);
+	return ret;
 }
 
 #define ADC_TM_GEN2_POLL_DELAY_MIN_US		100
@@ -508,13 +516,16 @@ static int adc_tm5_configure(struct adc_tm5_channel *channel, int low, int high)
 {
 	struct adc_tm5_chip *chip = channel->chip;
 	u8 buf[8];
-	u16 reg = ADC_TM5_M_ADC_CH_SEL_CTL(channel->channel);
+	unsigned int ch = channel->channel;
+	u16 reg = ADC_TM5_M_ADC_CH_SEL_CTL(ch);
 	int ret;
+
+	mutex_lock(&chip->adc_mutex_lock);
 
 	ret = adc_tm5_read(chip, reg, buf, sizeof(buf));
 	if (ret) {
-		dev_err(chip->dev, "channel %d params read failed: %d\n", channel->channel, ret);
-		return ret;
+		dev_err(chip->dev, "channel %d params read failed: %d\n", ch, ret);
+		goto out_unlock;
 	}
 
 	buf[0] = channel->adc_channel;
@@ -551,13 +562,32 @@ static int adc_tm5_configure(struct adc_tm5_channel *channel, int low, int high)
 
 	buf[7] |= ADC_TM5_M_MEAS_EN;
 
-	ret = adc_tm5_write(chip, reg, buf, sizeof(buf));
+	/*
+	 * Program channel select, thresholds, interval, control, and enable in
+	 * discrete writes matching downstream adc-tm5 so subtypes such as
+	 * PM8150B (0x2c) latch every field reliably before arming interrupts.
+	 */
+	ret = adc_tm5_write(chip, ADC_TM5_M_ADC_CH_SEL_CTL(ch), &buf[0], 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_LOW_THR0(ch), &buf[1], 2);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_HIGH_THR0(ch), &buf[3], 2);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_MEAS_INTERVAL_CTL(ch), &buf[5], 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_CTL(ch), &buf[6], 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_M_EN(ch), &buf[7], 1);
 	if (ret) {
-		dev_err(chip->dev, "channel %d params write failed: %d\n", channel->channel, ret);
-		return ret;
+		dev_err(chip->dev, "channel %d params write failed: %d\n", ch, ret);
+		goto out_unlock;
 	}
 
-	return adc_tm5_enable(chip);
+	ret = adc_tm5_enable(chip);
+
+out_unlock:
+	mutex_unlock(&chip->adc_mutex_lock);
+	return ret;
 }
 
 static int adc_tm5_gen2_configure(struct adc_tm5_channel *channel, int low, int high)
@@ -694,7 +724,7 @@ static int adc_tm5_register_tzd(struct adc_tm5_chip *adc_tm)
 static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 {
 	unsigned int i;
-	u8 buf[2];
+	u8 dig_param, fast_avg;
 	int ret;
 
 	for (i = 0; i < chip->nchannels; i++) {
@@ -704,21 +734,33 @@ static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 		}
 	}
 
-	buf[0] = chip->decimation;
-	buf[1] = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
+	mutex_init(&chip->adc_mutex_lock);
 
-	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, buf, sizeof(buf));
+	ret = adc_tm5_read(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
 	if (ret)
-		dev_err(chip->dev, "block write failed: %d\n", ret);
+		return ret;
+
+	dig_param &= ~ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK;
+	dig_param |= FIELD_PREP(ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK,
+				chip->decimation);
+	fast_avg = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
+
+	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_FAST_AVG_CTL, &fast_avg, 1);
+	if (ret)
+		dev_err(chip->dev, "global param write failed: %d\n", ret);
 
 	return ret;
 }
 
 static int adc_tm5_init(struct adc_tm5_chip *chip)
 {
-	u8 buf[4], channels_available;
+	u8 dig_param, fast_avg, timer1, timer23, channels_available;
 	int ret;
 	unsigned int i;
+
+	mutex_init(&chip->adc_mutex_lock);
 
 	ret = adc_tm5_read(chip, ADC_TM5_NUM_BTM,
 			   &channels_available, sizeof(channels_available));
@@ -734,15 +776,31 @@ static int adc_tm5_init(struct adc_tm5_chip *chip)
 		}
 	}
 
-	buf[0] = chip->decimation;
-	buf[1] = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
-	buf[2] = ADC_TM5_TIMER1;
-	buf[3] = FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL2_MASK, ADC_TM5_TIMER2) |
-		 FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL3_MASK, ADC_TM5_TIMER3);
+	ret = adc_tm5_read(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
+	if (ret)
+		return ret;
 
-	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, buf, sizeof(buf));
+	/*
+	 * Program global BTM parameters discretely with DEC_RATIO_SEL in
+	 * bits[3:2] so shared PBS channels (e.g. PM8150B CH_0/CH_1) stay valid.
+	 */
+	dig_param &= ~ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK;
+	dig_param |= FIELD_PREP(ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK,
+				chip->decimation);
+	fast_avg = chip->avg_samples | ADC_TM5_FAST_AVG_EN;
+	timer1 = ADC_TM5_TIMER1;
+	timer23 = FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL2_MASK, ADC_TM5_TIMER2) |
+		  FIELD_PREP(ADC_TM5_MEAS_INTERVAL_CTL3_MASK, ADC_TM5_TIMER3);
+
+	ret = adc_tm5_write(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_FAST_AVG_CTL, &fast_avg, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_MEAS_INTERVAL_CTL, &timer1, 1);
+	if (!ret)
+		ret = adc_tm5_write(chip, ADC_TM5_MEAS_INTERVAL_CTL2, &timer23, 1);
 	if (ret) {
-		dev_err(chip->dev, "block write failed: %d\n", ret);
+		dev_err(chip->dev, "global param write failed: %d\n", ret);
 		return ret;
 	}
 
@@ -1034,8 +1092,22 @@ static int adc_tm5_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	return devm_request_threaded_irq(dev, irq, NULL, adc_tm->data->isr,
+	ret = devm_request_threaded_irq(dev, irq, NULL, adc_tm->data->isr,
 			IRQF_ONESHOT, adc_tm->data->irq_name, adc_tm);
+	if (ret)
+		return ret;
+
+	if (device_property_read_bool(dev, "wakeup-source")) {
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			return ret;
+
+		ret = devm_pm_set_wake_irq(dev, irq);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static const struct of_device_id adc_tm5_match_table[] = {
