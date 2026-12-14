@@ -8,6 +8,7 @@
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_domain.h>
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
@@ -193,6 +194,14 @@ static int drm_aux_hpd_bridge_probe(struct auxiliary_device *auxdev,
 	data->bridge.ycbcr_420_allowed = true;
 
 	auxiliary_set_drvdata(auxdev, data);
+
+	/*
+	 * The auxiliary device reuses its parent's of_node, which causes
+	 * auxiliary_bus_probe() to attach it to the parent's PM domain without
+	 * runtime PM management. Detach it so this software-only bridge does
+	 * not pin the parent's power domain on.
+	 */
+	dev_pm_domain_detach(&auxdev->dev, true);
 
 	return devm_drm_bridge_add(data->dev, &data->bridge);
 }
