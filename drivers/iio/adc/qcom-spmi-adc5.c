@@ -15,6 +15,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -76,7 +77,11 @@
  */
 #define ADC5_CONV_TIME_MIN_US			263
 #define ADC5_CONV_TIME_MAX_US			264
+#define ADC5_CXSD_BLOCK_LATENCY_US		100
 #define ADC5_CONV_TIME_RETRY			400
+#define ADC5_CONV_FALLBACK_MIN_US		10000
+#define ADC5_CONV_FALLBACK_MAX_US		11000
+#define ADC5_CONV_FALLBACK_RETRY		30
 #define ADC5_CONV_TIMEOUT			msecs_to_jiffies(100)
 
 /* Digital version >= 5.3 supports hw_settle_2 */
@@ -151,8 +156,14 @@ struct adc5_chip {
 	bool			poll_eoc;
 	struct completion	complete;
 	struct mutex		lock;
+	struct pm_qos_request	pm_qos;
 	const struct adc5_data	*data;
 };
+
+static void adc5_remove_qos(void *data)
+{
+	cpu_latency_qos_remove_request(data);
+}
 
 static int adc5_read(struct adc5_chip *adc, u16 offset, u8 *data, int len)
 {
@@ -196,7 +207,13 @@ static int adc5_read_voltage_data(struct adc5_chip *adc, u16 *data)
 
 static int adc5_poll_wait_eoc(struct adc5_chip *adc)
 {
-	unsigned int count, retry = ADC5_CONV_TIME_RETRY;
+	unsigned int count;
+	unsigned int retry = adc->poll_eoc ? ADC5_CONV_TIME_RETRY :
+					     ADC5_CONV_FALLBACK_RETRY;
+	unsigned long min_us = adc->poll_eoc ? ADC5_CONV_TIME_MIN_US :
+					       ADC5_CONV_FALLBACK_MIN_US;
+	unsigned long max_us = adc->poll_eoc ? ADC5_CONV_TIME_MAX_US :
+					       ADC5_CONV_FALLBACK_MAX_US;
 	u8 status1;
 	int ret;
 
@@ -210,7 +227,7 @@ static int adc5_poll_wait_eoc(struct adc5_chip *adc)
 		if (status1 == ADC5_USR_STATUS1_EOC)
 			return 0;
 
-		usleep_range(ADC5_CONV_TIME_MIN_US, ADC5_CONV_TIME_MAX_US);
+		usleep_range(min_us, max_us);
 	}
 
 	return -ETIMEDOUT;
@@ -236,7 +253,8 @@ static int adc5_configure(struct adc5_chip *adc,
 			struct adc5_channel_prop *prop)
 {
 	int ret;
-	u8 buf[6];
+	u8 buf[5];
+	u8 conv_req = ADC5_USR_CONV_REQ_REQ;
 
 	/* Read registers 0x42 through 0x46 */
 	ret = adc5_read(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
@@ -260,13 +278,35 @@ static int adc5_configure(struct adc5_chip *adc,
 	/* Select ADC enable */
 	buf[4] |= ADC5_USR_EN_CTL1_ADC_EN;
 
-	/* Select CONV request */
-	buf[5] |= ADC5_USR_CONV_REQ_REQ;
-
 	if (!adc->poll_eoc)
 		reinit_completion(&adc->complete);
 
-	return adc5_write(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
+	/*
+	 * Program 0x42..0x47 in discrete single-byte writes matching
+	 * downstream qcom-spmi-adc5 so PMICs sharing the ADC5 arbiter with
+	 * PBS (such as PM8150B) latch each field before CONV_REQ.
+	 */
+	ret = adc5_write(adc, ADC5_USR_DIG_PARAM, &buf[0], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_FAST_AVG_CTL, &buf[1], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_CH_SEL_CTL, &buf[2], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_DELAY_CTL, &buf[3], 1);
+	if (ret)
+		return ret;
+
+	ret = adc5_write(adc, ADC5_USR_EN_CTL1, &buf[4], 1);
+	if (ret)
+		return ret;
+
+	return adc5_write(adc, ADC5_USR_CONV_REQ, &conv_req, 1);
 }
 
 static int adc7_configure(struct adc5_chip *adc,
@@ -318,6 +358,8 @@ static int adc5_do_conversion(struct adc5_chip *adc,
 	int ret;
 
 	mutex_lock(&adc->lock);
+	/* Keep CPUs out of cluster CXSD while the PMIC ADC5 arbiter is busy. */
+	cpu_latency_qos_update_request(&adc->pm_qos, ADC5_CXSD_BLOCK_LATENCY_US);
 
 	ret = adc5_configure(adc, prop);
 	if (ret) {
@@ -346,6 +388,7 @@ static int adc5_do_conversion(struct adc5_chip *adc,
 
 	ret = adc5_read_voltage_data(adc, data_volt);
 unlock:
+	cpu_latency_qos_update_request(&adc->pm_qos, PM_QOS_DEFAULT_VALUE);
 	mutex_unlock(&adc->lock);
 
 	return ret;
@@ -360,6 +403,7 @@ static int adc7_do_conversion(struct adc5_chip *adc,
 	u8 status;
 
 	mutex_lock(&adc->lock);
+	cpu_latency_qos_update_request(&adc->pm_qos, ADC5_CXSD_BLOCK_LATENCY_US);
 
 	ret = adc7_configure(adc, prop);
 	if (ret) {
@@ -383,6 +427,7 @@ static int adc7_do_conversion(struct adc5_chip *adc,
 	ret = adc5_read_voltage_data(adc, data_volt);
 
 unlock:
+	cpu_latency_qos_update_request(&adc->pm_qos, PM_QOS_DEFAULT_VALUE);
 	mutex_unlock(&adc->lock);
 
 	return ret;
@@ -899,6 +944,10 @@ static int adc5_probe(struct platform_device *pdev)
 
 	init_completion(&adc->complete);
 	mutex_init(&adc->lock);
+	cpu_latency_qos_add_request(&adc->pm_qos, PM_QOS_DEFAULT_VALUE);
+	ret = devm_add_action_or_reset(dev, adc5_remove_qos, &adc->pm_qos);
+	if (ret)
+		return ret;
 
 	ret = adc5_get_fw_data(adc);
 	if (ret)
