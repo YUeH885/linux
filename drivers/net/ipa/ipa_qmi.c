@@ -523,10 +523,11 @@ err_server_handle_release:
 /* Tear down IPA QMI handles */
 void ipa_qmi_teardown(struct ipa *ipa)
 {
-	cancel_work_sync(&ipa->qmi.init_driver_work);
-
+	/* Release client handle first so new_server callbacks cannot re-queue work. */
 	qmi_handle_release(&ipa->qmi.client_handle);
 	memset(&ipa->qmi.client_handle, 0, sizeof(ipa->qmi.client_handle));
+
+	cancel_work_sync(&ipa->qmi.init_driver_work);
 
 	qmi_handle_release(&ipa->qmi.server_handle);
 	memset(&ipa->qmi.server_handle, 0, sizeof(ipa->qmi.server_handle));
