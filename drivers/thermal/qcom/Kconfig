@@ -44,6 +44,15 @@ config QCOM_SPMI_ADC_TM5_GEN3
 	  Thermal client sets threshold temperature for both warm and cool and
 	  gets updated when a threshold is reached.
 
+config QCOM_SPMI_BCL
+	tristate "Qualcomm SPMI PMIC Battery Current Limiting"
+	depends on THERMAL_OF && MFD_SPMI_PMIC
+	help
+	  The PM8150B signals three battery current and voltage alarm levels
+	  on dedicated interrupts. This driver exposes them to the thermal
+	  framework so that board cooling maps can throttle the CPU and GPU
+	  while an alarm is active.
+
 config QCOM_SPMI_TEMP_ALARM
 	tristate "Qualcomm SPMI PMIC Temperature Alarm"
 	depends on OF && SPMI && IIO
