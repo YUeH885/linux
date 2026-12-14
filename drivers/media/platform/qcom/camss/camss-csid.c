@@ -538,15 +538,17 @@ const struct csid_format_info *csid_get_fmt_entry(const struct csid_format_info 
  */
 static int csid_set_clock_rates(struct csid_device *csid)
 {
+	struct csid_device *src_csid = csid->dual_master_csid ?: csid;
 	struct device *dev = csid->camss->dev;
 	const struct csid_format_info *fmt;
 	s64 link_freq;
 	int i, j;
 	int ret;
 
-	fmt = csid_get_fmt_entry(csid->res->formats->formats, csid->res->formats->nformats,
-				 csid->fmt[MSM_CSIPHY_PAD_SINK].code);
-	link_freq = camss_get_link_freq(&csid->subdev.entity, fmt->bpp,
+	fmt = csid_get_fmt_entry(src_csid->res->formats->formats,
+				 src_csid->res->formats->nformats,
+				 src_csid->fmt[MSM_CSIPHY_PAD_SINK].code);
+	link_freq = camss_get_link_freq(&src_csid->subdev.entity, fmt->bpp,
 					csid->phy.lane_cnt);
 	if (link_freq < 0)
 		link_freq = 0;
@@ -594,6 +596,48 @@ static int csid_set_clock_rates(struct csid_device *csid)
 			clk_set_rate(clock->clk, clock->freq[0]);
 		}
 	}
+
+	return 0;
+}
+
+static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg,
+				unsigned int num_lanes)
+{
+	u32 lane_assign = 0;
+	unsigned int i;
+
+	for (i = 0; i < num_lanes; i++)
+		lane_assign |= (lane_cfg ? lane_cfg->data[i].pos : i) <<
+			       (i * LANE_CFG_BITWIDTH);
+
+	return lane_assign;
+}
+
+static int csid_update_phy_config(struct csid_device *csid)
+{
+	struct media_pad *remote;
+	struct v4l2_subdev *sd;
+	struct csiphy_device *csiphy;
+	struct csiphy_lanes_cfg *lane_cfg;
+	int num_lanes;
+
+	if (csid->tpg_linked || csid->dual_slave)
+		return 0;
+
+	remote = media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]);
+	if (!remote || !is_media_entity_v4l2_subdev(remote->entity))
+		return -ENOLINK;
+
+	sd = media_entity_to_v4l2_subdev(remote->entity);
+	csiphy = v4l2_get_subdevdata(sd);
+	lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+	num_lanes = camss_get_active_data_lanes(remote->entity, lane_cfg->max_data);
+	if (num_lanes < 0)
+		return num_lanes;
+
+	lane_cfg->num_data = num_lanes;
+	csid->phy.lane_cnt = num_lanes;
+	csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, num_lanes);
 
 	return 0;
 }
@@ -685,6 +729,10 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 	int ret = 0;
 
 	if (on) {
+		ret = csid_update_phy_config(csid);
+		if (ret < 0)
+			return ret;
+
 		/*
 		 * From SDM845 onwards, the VFE needs to be powered on before
 		 * switching on the CSID. Do so unconditionally, as there is no
@@ -696,44 +744,28 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0)
-			return ret;
+			goto err_parent_put;
 
 		ret = regulator_bulk_enable(csid->num_supplies,
 					    csid->supplies);
-		if (ret < 0) {
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
+		if (ret < 0)
+			goto err_pm_runtime_put;
 
 		ret = csid_set_clock_rates(csid);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
+		if (ret < 0)
+			goto err_disable_supplies;
 
 		ret = camss_enable_clocks(csid->nclocks, csid->clock, dev);
-		if (ret < 0) {
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
+		if (ret < 0)
+			goto err_disable_supplies;
 
 		csid->phy.need_vc_update = true;
 
 		enable_irq(csid->irq);
 
 		ret = csid->res->hw_ops->reset(csid);
-		if (ret < 0) {
-			disable_irq(csid->irq);
-			camss_disable_clocks(csid->nclocks, csid->clock);
-			regulator_bulk_disable(csid->num_supplies,
-					       csid->supplies);
-			pm_runtime_put_sync(dev);
-			return ret;
-		}
+		if (ret < 0)
+			goto err_disable_irq;
 
 		csid->res->hw_ops->hw_version(csid);
 	} else {
@@ -746,35 +778,157 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 	}
 
 	return ret;
+
+err_disable_irq:
+	disable_irq(csid->irq);
+	camss_disable_clocks(csid->nclocks, csid->clock);
+err_disable_supplies:
+	regulator_bulk_disable(csid->num_supplies, csid->supplies);
+err_pm_runtime_put:
+	pm_runtime_put_sync(dev);
+err_parent_put:
+	csid->res->parent_dev_ops->put(camss, csid->id);
+	return ret;
 }
 
-/*
- * csid_set_stream - Enable/disable streaming on CSID module
- * @sd: CSID V4L2 subdevice
- * @enable: Requested streaming state
- *
- * Main configuration of CSID module is also done here.
- *
- * Return 0 on success or a negative error code otherwise
- */
+static int csid_prepare_stream(struct csid_device *csid)
+{
+	int ret;
+
+	if (csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED) {
+		ret = v4l2_ctrl_handler_setup(&csid->ctrls);
+		if (ret < 0) {
+			dev_err(csid->camss->dev,
+				"could not sync v4l2 controls: %d\n", ret);
+			return ret;
+		}
+	}
+
+	if (!csid->testgen.enabled &&
+	    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
+		return -ENOLINK;
+
+	return 0;
+}
+
+int msm_csid_set_port(struct media_pad *pad, bool enable, bool other_ports_active)
+{
+	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(pad->entity);
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	unsigned int port = pad->index - MSM_CSID_PAD_FIRST_SRC;
+	int ret;
+
+	if (WARN_ON(!csid->res->hw_ops->set_port ||
+		    pad->index < MSM_CSID_PAD_FIRST_SRC))
+		return -EOPNOTSUPP;
+
+	if (enable && !other_ports_active) {
+		ret = csid_prepare_stream(csid);
+		if (ret)
+			return ret;
+	}
+
+	ret = csid->res->hw_ops->set_port(csid, port, enable,
+					  other_ports_active);
+	if (ret && enable)
+		return ret;
+
+	if (port == MSM_CSID_MAX_SRC_STREAMS - 1 && csid->dual_slave_csid) {
+		int slave_ret =
+			csid->dual_slave_csid->res->hw_ops->set_port(
+				csid->dual_slave_csid, port, enable, false);
+		if (slave_ret) {
+			if (enable)
+				csid->res->hw_ops->set_port(csid, port, false,
+							    other_ports_active);
+			if (!ret)
+				ret = slave_ret;
+		}
+	}
+
+	return ret;
+}
+
+int msm_csid_dual_setup(struct csid_device *master, struct csid_device *slave,
+			u16 left_end, u16 right_start, u16 right_end)
+{
+	const unsigned int pix_pad =
+		MSM_CSID_PAD_FIRST_SRC + MSM_CSID_MAX_SRC_STREAMS - 1;
+	int ret;
+
+	if (slave->dual_slave || slave->dual_slave_csid)
+		return -EBUSY;
+
+	slave->saved_phy = slave->phy;
+	slave->saved_pix_fmt = slave->fmt[pix_pad];
+	slave->dual_slave = true;
+	slave->dual_master_csid = master;
+	slave->phy = master->phy;
+	slave->phy.en_vc = BIT(MSM_CSID_MAX_SRC_STREAMS - 1);
+	slave->fmt[pix_pad] = master->fmt[pix_pad];
+
+	ret = csid_set_power(&slave->subdev, 1);
+	if (ret) {
+		slave->fmt[pix_pad] = slave->saved_pix_fmt;
+		slave->phy = slave->saved_phy;
+		slave->dual_master_csid = NULL;
+		slave->dual_slave = false;
+		return ret;
+	}
+
+	master->pxl_hcrop_start = 0;
+	master->pxl_hcrop_end = left_end;
+	slave->pxl_hcrop_start = right_start;
+	slave->pxl_hcrop_end = right_end;
+	master->dual_slave_csid = slave;
+
+	return 0;
+}
+
+void msm_csid_dual_cleanup(struct csid_device *master)
+{
+	const unsigned int pix_pad =
+		MSM_CSID_PAD_FIRST_SRC + MSM_CSID_MAX_SRC_STREAMS - 1;
+	struct csid_device *slave;
+
+	if (!master)
+		return;
+
+	slave = master->dual_slave_csid;
+	master->dual_slave_csid = NULL;
+	master->pxl_hcrop_start = 0;
+	master->pxl_hcrop_end = 0;
+	if (!slave)
+		return;
+
+	slave->pxl_hcrop_start = 0;
+	slave->pxl_hcrop_end = 0;
+	csid_set_power(&slave->subdev, 0);
+	slave->fmt[pix_pad] = slave->saved_pix_fmt;
+	slave->phy = slave->saved_phy;
+	slave->dual_master_csid = NULL;
+	slave->dual_slave = false;
+}
+
+void msm_csid_pdaf_setup(struct csid_device *csid, bool enable, u8 vc, u8 dt)
+{
+	if (!csid)
+		return;
+
+	csid->pdaf_enabled = enable;
+	csid->pdaf_vc = enable ? vc : 0;
+	csid->pdaf_dt = enable ? dt : 0;
+}
+
 static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	int ret;
 
 	if (enable) {
-		if (csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED) {
-			ret = v4l2_ctrl_handler_setup(&csid->ctrls);
-			if (ret < 0) {
-				dev_err(csid->camss->dev,
-					"could not sync v4l2 controls: %d\n", ret);
-				return ret;
-			}
-		}
-
-		if (!csid->testgen.enabled &&
-		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
-			return -ENOLINK;
+		ret = csid_prepare_stream(csid);
+		if (ret)
+			return ret;
 	}
 
 	if (csid->phy.need_vc_update) {
@@ -1215,27 +1369,6 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id)
 }
 
 /*
- * csid_get_lane_assign - Calculate lane assign by csiphy/tpg lane num
- * @lane_cfg: CSI2 lane configuration
- * @num_lanes: lane num
- *
- * Return lane assign
- */
-static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg, int num_lanes)
-{
-	u32 lane_assign = 0;
-	int pos;
-	int i;
-
-	for (i = 0; i < num_lanes; i++) {
-		pos = lane_cfg ? lane_cfg->data[i].pos : i;
-		lane_assign |= pos << (i * LANE_CFG_BITWIDTH);
-	}
-
-	return lane_assign;
-}
-
-/*
  * csid_link_setup - Setup CSID connections
  * @entity: Pointer to media entity structure
  * @local: Pointer to local pad
@@ -1288,8 +1421,9 @@ static int csid_link_setup(struct media_entity *entity,
 			csid->phy.csiphy_id = csiphy->id;
 
 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
-			csid->phy.lane_cnt = lane_cfg->num_data;
-			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
+			lane_cfg->num_data = lane_cfg->max_data;
+			csid->phy.lane_cnt = lane_cfg->max_data;
+			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->max_data);
 			csid->tpg_linked = false;
 		}
 	}
@@ -1401,6 +1535,7 @@ int msm_csid_register_entity(struct csid_device *csid,
 	for (i = MSM_CSID_PAD_FIRST_SRC; i < MSM_CSID_PADS_NUM; ++i)
 		pads[i].flags = MEDIA_PAD_FL_SOURCE;
 
+	sd->grp_id = CSID_GRP_ID;
 	sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 	sd->entity.ops = &csid_media_ops;
 	ret = media_entity_pads_init(&sd->entity, MSM_CSID_PADS_NUM, pads);

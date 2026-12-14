@@ -7,6 +7,7 @@
  * Copyright (C) 2020 Linaro Ltd.
  */
 #include <linux/completion.h>
+#include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -119,6 +120,41 @@
 							+ 0x100 * (rdi))
 #define CSID_RDI_RPP_LINE_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x230 : 0x330)\
 							+ 0x100 * (rdi))
+
+#define CSID_RDI_STATUS(port)		(CSID_RDI_CFG0(port) + 0x50)
+#define CSID_PATH_HALTED		BIT(0)
+#define CSID_HALT_AT_FRAME_BOUNDARY	0
+#define CSID_HALT_IMMEDIATELY		2
+
+#define CSID_PXL_IRQ_STATUS		0x30
+#define CSID_PXL_IRQ_CLEAR		0x38
+#define CSID_PXL_IRQ_RESET_DONE		BIT(1)
+#define CSID_PXL_HCROP			0x21c
+#define CSID_PXL_VCROP			0x220
+#define CSID_PXL_CFG0			0x200
+#define CSID_PXL_CFG1			0x204
+#define CSID_PXL_CTRL			0x208
+#define CSID_PXL_STATUS			0x254
+#define CSID_PXL_RST_STROBES		0x240
+#define CSID_PXL_FRM_DROP_PERIOD	0x210
+#define CSID_PXL_FRM_DROP_PATTERN	0x20c
+#define CSID_PXL_IRQ_SUBSAMPLE_PERIOD	0x218
+#define CSID_PXL_IRQ_SUBSAMPLE_PATTERN	0x214
+#define CSID_PXL_PIX_DROP_PERIOD	0x228
+#define CSID_PXL_PIX_DROP_PATTERN	0x224
+#define CSID_PXL_LINE_DROP_PERIOD	0x230
+#define CSID_PXL_LINE_DROP_PATTERN	0x22c
+#define CSID_PXL_CFG0_PATH_EN		BIT(31)
+#define CSID_PXL_CFG0_STORE_EN		BIT(7)
+#define CSID_PXL_CFG0_CROP_H_EN		BIT(5)
+#define CSID_PXL_CFG0_CROP_V_EN		BIT(6)
+#define CSID_PXL_CFG0_EARLY_EOF_EN	BIT(29)
+#define CSID_PXL_CFG0_INPUT_EN		BIT(0)
+#define CSID_PXL_CFG0_SOF_RETIMING_EN	BIT(1)
+#define CSID_PXL_CFG0_VC_SHIFT		22
+#define CSID_PXL_CFG0_DT_SHIFT		16
+#define CSID_PXL_CFG0_FMT_SHIFT		12
+#define CSID_PXL_CFG1_TIMESTAMP_SEL	2
 
 #define CSID_TPG_CTRL		0x600
 #define		TPG_CTRL_TEST_EN		0
@@ -322,9 +358,62 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
 }
 
+static void __csid_configure_pix_stream(struct csid_device *csid, u8 enable,
+					u8 port, u8 vc)
+{
+	struct v4l2_mbus_framefmt *input_format =
+		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+	const struct csid_format_info *format =
+		csid_get_fmt_entry(csid->res->formats->formats,
+				   csid->res->formats->nformats,
+				   input_format->code);
+	u16 hcrop_start = csid->pxl_hcrop_end ? csid->pxl_hcrop_start : 0;
+	u16 hcrop_end = csid->pxl_hcrop_end ? csid->pxl_hcrop_end :
+			input_format->width - 1;
+	u32 val;
+
+	if (!enable) {
+		val = readl_relaxed(csid->base + CSID_PXL_CFG0);
+		val &= ~(CSID_PXL_CFG0_PATH_EN | CSID_PXL_CFG0_STORE_EN);
+		writel_relaxed(val, csid->base + CSID_PXL_CFG0);
+		return;
+	}
+
+	val = vc << CSID_PXL_CFG0_VC_SHIFT;
+	val |= format->data_type << CSID_PXL_CFG0_DT_SHIFT;
+	val |= format->decode_format << CSID_PXL_CFG0_FMT_SHIFT;
+	val |= CSID_PXL_CFG0_INPUT_EN | CSID_PXL_CFG0_SOF_RETIMING_EN |
+	       CSID_PXL_CFG0_CROP_H_EN | CSID_PXL_CFG0_CROP_V_EN |
+	       CSID_PXL_CFG0_EARLY_EOF_EN;
+	writel_relaxed(((u32)hcrop_end << 16) | hcrop_start,
+		       csid->base + CSID_PXL_HCROP);
+	writel_relaxed((input_format->height - 1) << 16, csid->base + CSID_PXL_VCROP);
+	val |= CSID_PXL_CFG0_STORE_EN;
+	val |= CSID_PXL_CFG0_PATH_EN;
+	writel_relaxed(val, csid->base + CSID_PXL_CFG0);
+
+	writel_relaxed(CSID_PXL_CFG1_TIMESTAMP_SEL,
+		       csid->base + CSID_PXL_CFG1);
+	writel_relaxed(1, csid->base + CSID_PXL_FRM_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_PXL_FRM_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_PXL_IRQ_SUBSAMPLE_PERIOD);
+	writel_relaxed(0, csid->base + CSID_PXL_IRQ_SUBSAMPLE_PATTERN);
+	writel_relaxed(1, csid->base + CSID_PXL_PIX_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_PXL_PIX_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_PXL_LINE_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_PXL_LINE_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_PXL_CTRL);
+	dev_dbg(csid->camss->dev,
+		"CSID%d PIX enable fmt=0x%x dt=0x%x cfg0=0x%x cfg1=0x%x\n",
+		csid->id, input_format->code, format->data_type,
+		readl_relaxed(csid->base + CSID_PXL_CFG0),
+		readl_relaxed(csid->base + CSID_PXL_CFG1));
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
+	bool is_pix;
 	u8 i;
 
 	/* Loop through all enabled ports and configure a stream for each */
@@ -333,10 +422,114 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			if (tg->enabled)
 				__csid_configure_testgen(csid, enable, i, 0);
 
-			__csid_configure_rdi_stream(csid, enable, i, 0);
+			is_pix = csid->camss->res->version == CAMSS_8150 &&
+				 !csid_is_lite(csid) && i == 3;
+
+			if (is_pix) {
+				__csid_configure_pix_stream(csid, enable, i, 0);
+			} else {
+				__csid_configure_rdi_stream(csid, enable, i, 0);
+				__csid_ctrl_rdi(csid, enable, i);
+			}
 			__csid_configure_rx(csid, &csid->phy, 0);
-			__csid_ctrl_rdi(csid, enable, i);
 		}
+}
+
+static void __csid_configure_pdaf_stream(struct csid_device *csid, u8 enable)
+{
+	const u8 port = 1;
+	u32 val;
+
+	if (!enable) {
+		writel(CSID_HALT_AT_FRAME_BOUNDARY,
+		       csid->base + CSID_RDI_CTRL(port));
+		if (readl_poll_timeout(csid->base + CSID_RDI_STATUS(port), val,
+				       val & CSID_PATH_HALTED, 100, 100000)) {
+			writel(CSID_HALT_IMMEDIATELY,
+			       csid->base + CSID_RDI_CTRL(port));
+			readl_poll_timeout(csid->base + CSID_RDI_STATUS(port),
+					   val, val & CSID_PATH_HALTED,
+					   100, 10000);
+		}
+		val = readl(csid->base + CSID_RDI_CFG0(port));
+		writel(val & ~BIT(RDI_CFG0_ENABLE),
+		       csid->base + CSID_RDI_CFG0(port));
+		return;
+	}
+
+	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
+	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
+	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
+	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+	val |= (u32)csid->pdaf_dt << RDI_CFG0_DATA_TYPE;
+	val |= (u32)csid->pdaf_vc << RDI_CFG0_VIRTUAL_CHANNEL;
+	val |= (port & 0x03) << RDI_CFG0_DT_ID;
+	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
+
+	writel_relaxed(2 << RDI_CFG1_TIMESTAMP_STB_SEL,
+		       csid->base + CSID_RDI_CFG1(port));
+	writel_relaxed(1, csid->base + CSID_RDI_FRM_DROP_PERIOD(port));
+	writel_relaxed(0, csid->base + CSID_RDI_FRM_DROP_PATTERN(port));
+	writel_relaxed(1, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PERIOD(port));
+	writel_relaxed(0, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PATTERN(port));
+	writel_relaxed(1, csid->base + CSID_RDI_RPP_PIX_DROP_PERIOD(port));
+	writel_relaxed(0, csid->base + CSID_RDI_RPP_PIX_DROP_PATTERN(port));
+	writel_relaxed(1, csid->base + CSID_RDI_RPP_LINE_DROP_PERIOD(port));
+	writel_relaxed(0, csid->base + CSID_RDI_RPP_LINE_DROP_PATTERN(port));
+	writel_relaxed(0, csid->base + CSID_RDI_CTRL(port));
+
+	val |= BIT(RDI_CFG0_ENABLE);
+	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
+	__csid_ctrl_rdi(csid, 1, port);
+}
+
+static int csid_gen2_set_port(struct csid_device *csid, unsigned int port,
+			      bool enable, bool other_ports_active)
+{
+	bool pixel = !csid_is_lite(csid) && port == MSM_CSID_MAX_SRC_STREAMS - 1;
+	u32 status = pixel ? CSID_PXL_STATUS : CSID_RDI_STATUS(port);
+	u32 ctrl = pixel ? CSID_PXL_CTRL : CSID_RDI_CTRL(port);
+	u32 cfg = pixel ? CSID_PXL_CFG0 : CSID_RDI_CFG0(port);
+	u32 path_enable = pixel ? CSID_PXL_CFG0_PATH_EN | CSID_PXL_CFG0_STORE_EN
+				: BIT(RDI_CFG0_ENABLE);
+	u32 value;
+	int ret;
+
+	if (enable) {
+		if (!other_ports_active)
+			__csid_configure_rx(csid, &csid->phy, 0);
+		if (pixel) {
+			__csid_configure_pix_stream(csid, 1, port, 0);
+			if (csid->pdaf_enabled)
+				__csid_configure_pdaf_stream(csid, 1);
+		} else {
+			__csid_configure_rdi_stream(csid, 1, port, 0);
+			__csid_ctrl_rdi(csid, 1, port);
+		}
+		if (csid->testgen.enabled && !other_ports_active)
+			__csid_configure_testgen(csid, 1, port, 0);
+		return 0;
+	}
+
+	if (pixel && csid->pdaf_enabled)
+		__csid_configure_pdaf_stream(csid, 0);
+
+	writel(CSID_HALT_AT_FRAME_BOUNDARY, csid->base + ctrl);
+	ret = readl_poll_timeout(csid->base + status, value,
+				 value & CSID_PATH_HALTED, 100, 100000);
+	if (ret) {
+		writel(CSID_HALT_IMMEDIATELY, csid->base + ctrl);
+		ret = readl_poll_timeout(csid->base + status, value,
+					 value & CSID_PATH_HALTED, 100, 10000);
+	}
+
+	value = readl(csid->base + cfg);
+	writel(value & ~path_enable, csid->base + cfg);
+
+	if (csid->testgen.enabled && !other_ports_active)
+		__csid_configure_testgen(csid, 0, port, 0);
+
+	return ret;
 }
 
 static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
@@ -368,12 +561,23 @@ static irqreturn_t csid_isr(int irq, void *dev)
 	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
 
-	/* Read and clear IRQ status for each enabled RDI channel */
-	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
-		if (csid->phy.en_vc & BIT(i)) {
-			val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
-			writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+		u32 status, clear;
+
+		if (!(csid->phy.en_vc & BIT(i)) &&
+		    !(i == 1 && csid->pdaf_enabled))
+			continue;
+
+		if (!csid_is_lite(csid) && i == MSM_CSID_MAX_SRC_STREAMS - 1) {
+			status = CSID_PXL_IRQ_STATUS;
+			clear = CSID_PXL_IRQ_CLEAR;
+		} else {
+			status = CSID_CSI2_RDIN_IRQ_STATUS(i);
+			clear = CSID_CSI2_RDIN_IRQ_CLEAR(i);
 		}
+		val = readl_relaxed(csid->base + status);
+		writel_relaxed(val, csid->base + clear);
+	}
 
 	val = 1 << IRQ_CMD_CLEAR;
 	writel_relaxed(val, csid->base + CSID_IRQ_CMD);
@@ -413,6 +617,21 @@ static int csid_reset(struct csid_device *csid)
 		return -EIO;
 	}
 
+	if (csid->camss->res->version == CAMSS_8150 && !csid_is_lite(csid)) {
+		int ret;
+
+		writel_relaxed(0x7f, csid->base + CSID_PXL_RST_STROBES);
+		ret = readl_poll_timeout(csid->base + CSID_PXL_IRQ_STATUS, val,
+					 val & CSID_PXL_IRQ_RESET_DONE, 10, 10000);
+		if (ret) {
+			dev_err(csid->camss->dev, "CSID pixel reset timeout\n");
+			return ret;
+		}
+		writel_relaxed(CSID_PXL_IRQ_RESET_DONE,
+			       csid->base + CSID_PXL_IRQ_CLEAR);
+		writel_relaxed(1, csid->base + CSID_IRQ_CMD);
+	}
+
 	return 0;
 }
 
@@ -424,6 +643,7 @@ static void csid_subdev_init(struct csid_device *csid)
 
 const struct csid_hw_ops csid_ops_gen2 = {
 	.configure_stream = csid_configure_stream,
+	.set_port = csid_gen2_set_port,
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
 	.isr = csid_isr,

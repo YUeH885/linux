@@ -89,6 +89,7 @@ enum camss_version {
 	CAMSS_8x39,
 	CAMSS_8x53,
 	CAMSS_8x96,
+	CAMSS_8150,
 	CAMSS_8250,
 	CAMSS_8280XP,
 	CAMSS_8300,
@@ -126,6 +127,10 @@ struct camss {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
 	struct media_device media_dev;
+	/* Serializes pipeline transitions across capture queues. */
+	struct mutex stream_lock;
+	/* Serializes shared rail OPP state across VFEs. */
+	struct mutex opp_lock;
 	struct device *dev;
 	struct csiphy_device *csiphy;
 	struct tpg_device *tpg;
@@ -138,6 +143,10 @@ struct camss {
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	struct device *mmcx_genpd;
+	struct device_link *mmcx_genpd_link;
+	struct device *mx_genpd;
+	struct device_link *mx_genpd_link;
 	struct icc_path *icc_path[ICC_SM8250_COUNT];
 	const struct camss_resources *res;
 	bool legacy_phy;
@@ -171,11 +180,15 @@ int camss_enable_clocks(int nclocks, struct camss_clock *clock,
 			struct device *dev);
 void camss_disable_clocks(int nclocks, struct camss_clock *clock);
 struct media_pad *camss_find_sensor_pad(struct media_entity *entity);
+int camss_get_active_data_lanes(struct media_entity *entity,
+				unsigned int max_data_lanes);
 s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
 			unsigned int lanes);
-int camss_get_pixel_clock(struct media_entity *entity, u64 *pixel_clock);
+int camss_get_csi2_pixel_rate(struct media_entity *entity, unsigned int bpp,
+			      u64 *pixel_rate);
 int camss_pm_domain_on(struct camss *camss, int id);
 void camss_pm_domain_off(struct camss *camss, int id);
+int camss_update_rail_corners(struct camss *camss);
 int camss_vfe_get(struct camss *camss, int id);
 void camss_vfe_put(struct camss *camss, int id);
 void camss_delete(struct camss *camss);
