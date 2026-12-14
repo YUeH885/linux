@@ -12864,6 +12864,13 @@ S:	Maintained
 W:	https://github.com/o2genum/ideapad-slidebar
 F:	drivers/input/misc/ideapad_slidebar.c
 
+IDT P9222 WIRELESS POWER RECEIVER
+M:	Yuzu <yuzu23234@gmail.com>
+S:	Maintained
+F:	Documentation/devicetree/bindings/power/supply/idt,p9222.yaml
+F:	drivers/power/supply/idtp9222.c
+F:	drivers/power/supply/idtp9222.h
+
 IDT VersaClock 5 CLOCK DRIVER
 M:	Luca Ceresoli <luca@lucaceresoli.net>
 S:	Maintained
@@ -23173,6 +23180,16 @@ F:	drivers/firmware/qcom/qcom_pas.c
 F:	drivers/firmware/qcom/qcom_pas.h
 F:	drivers/firmware/qcom/qcom_pas_tee.c
 F:	include/linux/firmware/qcom/qcom_pas.h
+
+QUALCOMM PM8150B AND SMB1355 CHARGERS
+M:	Yuzu <yuzu23234@gmail.com>
+S:	Maintained
+F:	Documentation/devicetree/bindings/mfd/qcom,i2c-pmic.yaml
+F:	Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
+F:	Documentation/devicetree/bindings/power/supply/qcom,smb1355.yaml
+F:	drivers/mfd/qcom-i2c-pmic.c
+F:	drivers/power/supply/qcom_pm8150b.c
+F:	drivers/power/supply/qcom_smb1355.c
 
 QUALCOMM SMB CHARGER DRIVER
 M:	Casey Connolly <casey.connolly@linaro.org>
