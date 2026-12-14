@@ -11,7 +11,6 @@
 #include <linux/of_clk.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <linux/interconnect.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
@@ -20,6 +19,7 @@
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
+#include "dwc3-qcom-icc.h"
 #include "glue.h"
 
 /* USB QSCRATCH Hardware registers */
@@ -41,14 +41,6 @@
 #define SDM845_QSCRATCH_BASE_OFFSET		0xf8800
 #define SDM845_QSCRATCH_SIZE			0x400
 #define SDM845_DWC3_CORE_SIZE			0xcd00
-
-/* Interconnect path bandwidths in MBps */
-#define USB_MEMORY_AVG_HS_BW MBps_to_icc(240)
-#define USB_MEMORY_PEAK_HS_BW MBps_to_icc(700)
-#define USB_MEMORY_AVG_SS_BW  MBps_to_icc(1000)
-#define USB_MEMORY_PEAK_SS_BW MBps_to_icc(2500)
-#define APPS_USB_AVG_BW 0
-#define APPS_USB_PEAK_BW MBps_to_icc(40)
 
 /* Qualcomm SoCs with multiport support has up to 4 ports */
 #define DWC3_QCOM_MAX_PORTS	4
@@ -81,8 +73,7 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
-	struct icc_path		*icc_path_ddr;
-	struct icc_path		*icc_path_apps;
+	struct dwc3_qcom_icc	icc;
 
 	enum usb_role		current_role;
 };
@@ -124,103 +115,11 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
 				  LANE0_PWR_PRESENT);
 		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
-				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
+				  UTMI_OTG_VBUS_VALID);
+		/* Keep software ownership so an absent cable drives session-valid low. */
+		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
+				  SW_SESSVLD_SEL);
 	}
-}
-
-static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
-{
-	int ret;
-
-	ret = icc_enable(qcom->icc_path_ddr);
-	if (ret)
-		return ret;
-
-	ret = icc_enable(qcom->icc_path_apps);
-	if (ret)
-		icc_disable(qcom->icc_path_ddr);
-
-	return ret;
-}
-
-static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
-{
-	int ret;
-
-	ret = icc_disable(qcom->icc_path_ddr);
-	if (ret)
-		return ret;
-
-	ret = icc_disable(qcom->icc_path_apps);
-	if (ret)
-		icc_enable(qcom->icc_path_ddr);
-
-	return ret;
-}
-
-/**
- * dwc3_qcom_interconnect_init() - Get interconnect path handles
- * and set bandwidth.
- * @qcom:			Pointer to the concerned usb core.
- *
- */
-static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
-{
-	enum usb_device_speed max_speed;
-	struct device *dev = qcom->dev;
-	int ret;
-
-	qcom->icc_path_ddr = of_icc_get(dev, "usb-ddr");
-	if (IS_ERR(qcom->icc_path_ddr)) {
-		return dev_err_probe(dev, PTR_ERR(qcom->icc_path_ddr),
-				     "failed to get usb-ddr path\n");
-	}
-
-	qcom->icc_path_apps = of_icc_get(dev, "apps-usb");
-	if (IS_ERR(qcom->icc_path_apps)) {
-		ret = dev_err_probe(dev, PTR_ERR(qcom->icc_path_apps),
-				    "failed to get apps-usb path\n");
-		goto put_path_ddr;
-	}
-
-	max_speed = usb_get_maximum_speed(qcom->dwc.dev);
-	if (max_speed >= USB_SPEED_SUPER || max_speed == USB_SPEED_UNKNOWN) {
-		ret = icc_set_bw(qcom->icc_path_ddr,
-				USB_MEMORY_AVG_SS_BW, USB_MEMORY_PEAK_SS_BW);
-	} else {
-		ret = icc_set_bw(qcom->icc_path_ddr,
-				USB_MEMORY_AVG_HS_BW, USB_MEMORY_PEAK_HS_BW);
-	}
-	if (ret) {
-		dev_err(dev, "failed to set bandwidth for usb-ddr path: %d\n", ret);
-		goto put_path_apps;
-	}
-
-	ret = icc_set_bw(qcom->icc_path_apps, APPS_USB_AVG_BW, APPS_USB_PEAK_BW);
-	if (ret) {
-		dev_err(dev, "failed to set bandwidth for apps-usb path: %d\n", ret);
-		goto put_path_apps;
-	}
-
-	return 0;
-
-put_path_apps:
-	icc_put(qcom->icc_path_apps);
-put_path_ddr:
-	icc_put(qcom->icc_path_ddr);
-	return ret;
-}
-
-/**
- * dwc3_qcom_interconnect_exit() - Release interconnect path handles
- * @qcom:			Pointer to the concerned usb core.
- *
- * This function is used to release interconnect path handle.
- */
-static void dwc3_qcom_interconnect_exit(struct dwc3_qcom *qcom)
-{
-	icc_put(qcom->icc_path_ddr);
-	icc_put(qcom->icc_path_apps);
 }
 
 /* Only usable in contexts where the role can not change. */
@@ -335,24 +234,30 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
 }
 
-static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, pm_message_t msg)
 {
+	struct dwc3 *dwc = &qcom->dwc;
 	u32 val;
 	int i, ret;
 
 	if (qcom->is_suspended)
 		return 0;
 
-	for (i = 0; i < qcom->num_ports; i++) {
-		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
-		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
-			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+	/* The device and full-reinit paths power off the PHYs before this callback. */
+	if (dwc3_qcom_is_host(qcom) && wakeup &&
+	    (PMSG_IS_AUTO(msg) || !dwc->needs_full_reinit)) {
+		for (i = 0; i < qcom->num_ports; i++) {
+			ret = readl_poll_timeout(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i],
+						 val, val & PWR_EVNT_LPM_IN_L2_MASK, 10, 5000);
+			if (ret) {
+				dev_err(qcom->dev, "port-%d HS-PHY failed to enter L2\n", i + 1);
+				return ret;
+			}
+		}
 	}
 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
 
-	ret = dwc3_qcom_interconnect_disable(qcom);
-	if (ret)
-		dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
+	icc_bulk_disable(qcom->icc.num_paths, qcom->icc.paths);
 
 	/*
 	 * The role is stable during suspend as role switching is done from a
@@ -384,7 +289,7 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (ret < 0)
 		return ret;
 
-	ret = dwc3_qcom_interconnect_enable(qcom);
+	ret = icc_bulk_enable(qcom->icc.num_paths, qcom->icc.paths);
 	if (ret)
 		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
 
@@ -570,10 +475,7 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 		return;
 	}
 
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, true);
+	dwc3_qcom_vbus_override_enable(qcom, next_role == USB_ROLE_DEVICE);
 
 	pm_runtime_mark_last_busy(qcom->dev);
 	pm_runtime_put_sync(qcom->dev);
@@ -582,7 +484,7 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 	 * Current role changes via usb_role_switch_set_role callback protected
 	 * internally by mutex lock.
 	 */
-	qcom->current_role = next_role;
+	WRITE_ONCE(qcom->current_role, next_role);
 }
 
 static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
@@ -598,7 +500,8 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	if (!is_on)
 		return;
 
-	dwc3_qcom_vbus_override_enable(qcom, true);
+	dwc3_qcom_vbus_override_enable(qcom,
+				      READ_ONCE(qcom->current_role) == USB_ROLE_DEVICE);
 	pm_runtime_mark_last_busy(qcom->dev);
 }
 
@@ -711,7 +614,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto clk_disable;
 	}
 
-	ret = dwc3_qcom_interconnect_init(qcom);
+	ret = dwc3_qcom_icc_init(dev, &qcom->icc,
+			       usb_get_maximum_speed(qcom->dwc.dev));
 	if (ret)
 		goto remove_core;
 
@@ -740,7 +644,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 
 	dwc3_core_remove(&qcom->dwc);
 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
-	dwc3_qcom_interconnect_exit(qcom);
+	dwc3_qcom_icc_exit(&qcom->icc);
 
 	pm_runtime_put_noidle(qcom->dev);
 }
@@ -756,9 +660,15 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = dwc3_qcom_suspend(qcom, wakeup);
-	if (ret)
+	ret = dwc3_qcom_suspend(qcom, wakeup, PMSG_SUSPEND);
+	if (ret) {
+		int resume_ret = dwc3_pm_resume(&qcom->dwc);
+
+		if (resume_ret)
+			dev_err(dev, "failed to restore core after suspend error: %d\n",
+				resume_ret);
 		return ret;
+	}
 
 	qcom->pm_suspended = true;
 
@@ -771,6 +681,11 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
+
+	if (pm_runtime_suspended(dev) && dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE) {
+		qcom->pm_suspended = false;
+		return 0;
+	}
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
 	if (ret)
@@ -809,7 +724,16 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
-	return dwc3_qcom_suspend(qcom, true);
+	ret = dwc3_qcom_suspend(qcom, true, PMSG_AUTO_SUSPEND);
+	if (ret) {
+		int resume_ret = dwc3_runtime_resume(&qcom->dwc);
+
+		if (resume_ret)
+			dev_err(dev, "failed to restore core after runtime suspend error: %d\n",
+				resume_ret);
+	}
+
+	return ret;
 }
 
 static int dwc3_qcom_runtime_resume(struct device *dev)
