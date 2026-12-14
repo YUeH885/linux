@@ -1,0 +1,12 @@
+What:		/sys/class/backlight/<backlight>/device/sunlight_enhancement
+Date:		November 2026
+Contact:	linux-arm-msm@vger.kernel.org
+Description:
+		Read or write the outdoor contrast enhancement state of the LG
+		SW43410 panel. A value of 1 selects the factory outdoor contrast
+		curve. A value of 0 restores the default curve. The panel restores
+		the default curve when blanked.
+
+		Changing the state returns EAGAIN while the panel is unlit.
+		Enabling enhancement returns EBUSY while panel thermal mitigation
+		is active.
