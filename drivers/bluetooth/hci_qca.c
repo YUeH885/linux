@@ -621,6 +621,7 @@ static int qca_open(struct hci_uart *hu)
 
 	if (hu->serdev) {
 		qcadev = serdev_device_get_drvdata(hu->serdev);
+		set_bit(QCA_BT_OFF, &qca->flags);
 
 		switch (qcadev->btsoc_type) {
 		case QCA_WCN3950:
@@ -1223,7 +1224,7 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
 		struct hci_event_hdr *hdr = (void *)skb->data;
 
-		/* For the WCN3990 the vendor command for a baudrate change
+		/* For WCN3990 and WCN3998 the vendor command for a baudrate change
 		 * isn't sent as synchronous HCI command, because the
 		 * controller sends the corresponding vendor event with the
 		 * new baudrate. The event is received and properly decoded
@@ -1286,6 +1287,10 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
 	struct qca_data *qca = hu->priv;
+
+	/* Ignore power-pulse bytes until setup opens the H4 transport. */
+	if (test_bit(QCA_BT_OFF, &qca->flags))
+		return count;
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
@@ -1531,6 +1536,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 
 		switch (soc_type) {
 		case QCA_WCN3990:
+		case QCA_WCN3998:
 			reinit_completion(&qca->drop_ev_comp);
 			set_bit(QCA_DROP_VENDOR_EVENT, &qca->flags);
 			break;
@@ -1567,6 +1573,7 @@ error:
 
 		switch (soc_type) {
 		case QCA_WCN3990:
+		case QCA_WCN3998:
 			/* Wait for the controller to send the vendor event
 			 * for the baudrate change command.
 			 */
@@ -1770,10 +1777,13 @@ static int qca_port_open(struct hci_uart *hu)
 	int ret;
 
 	ret = serdev_device_open(hu->serdev);
-	if (!ret)
-		set_bit(HCI_UART_PROTO_READY, &hu->flags);
+	if (ret) {
+		bt_dev_err(hu->hdev, "failed to open port");
+		return ret;
+	}
 
-	return ret;
+	set_bit(HCI_UART_PROTO_READY, &hu->flags);
+	return 0;
 }
 
 static int qca_port_reopen(struct hci_uart *hu)
@@ -1787,10 +1797,8 @@ static int qca_port_reopen(struct hci_uart *hu)
 	 */
 	qca_port_close(hu);
 	ret = qca_port_open(hu);
-	if (ret) {
-		bt_dev_err(hu->hdev, "failed to open port");
+	if (ret)
 		return ret;
-	}
 
 	hci_uart_set_flow_control(hu, false);
 
@@ -1816,10 +1824,8 @@ static int qca_regulator_init(struct hci_uart *hu)
 			return ret;
 
 		ret = qca_port_open(hu);
-		if (ret) {
-			bt_dev_err(hu->hdev, "failed to open port");
+		if (ret)
 			return ret;
-		}
 	}
 
 	switch (soc_type) {
@@ -1908,7 +1914,8 @@ static int qca_power_on(struct hci_dev *hdev)
 		}
 	}
 
-	clear_bit(QCA_BT_OFF, &qca->flags);
+	if (!ret)
+		clear_bit(QCA_BT_OFF, &qca->flags);
 	return ret;
 }
 
@@ -2094,12 +2101,9 @@ out:
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
-				qca_port_close(hu);
-				ret = qca_port_open(hu);
-				if (ret) {
-					bt_dev_err(hdev, "failed to open port");
+				ret = qca_port_reopen(hu);
+				if (ret)
 					return ret;
-				}
 			}
 			retries++;
 			goto retry;
@@ -2268,6 +2272,8 @@ static void qca_power_off(struct hci_uart *hu)
 	 */
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
+	if (hu->serdev)
+		set_bit(QCA_BT_OFF, &qca->flags);
 	qca_flush(hu);
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 
@@ -2300,7 +2306,6 @@ static void qca_power_off(struct hci_uart *hu)
 
 	if (power && power->pwrseq) {
 		pwrseq_disable(power->pwrseq);
-		set_bit(QCA_BT_OFF, &qca->flags);
 		return;
         }
 
@@ -2327,8 +2332,6 @@ static void qca_power_off(struct hci_uart *hu)
 	default:
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
 	}
-
-	set_bit(QCA_BT_OFF, &qca->flags);
 }
 
 static int qca_hci_shutdown(struct hci_dev *hdev)
@@ -2372,13 +2375,14 @@ static int qca_regulator_enable(struct qca_serdev *qcadev)
 	if (ret)
 		return ret;
 
-	power->vregs_on = true;
-
 	ret = clk_prepare_enable(qcadev->susclk);
-	if (ret)
-		qca_regulator_disable(qcadev);
+	if (ret) {
+		regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+		return ret;
+	}
 
-	return ret;
+	power->vregs_on = true;
+	return 0;
 }
 
 static void qca_regulator_disable(struct qca_serdev *qcadev)
@@ -2394,7 +2398,9 @@ static void qca_regulator_disable(struct qca_serdev *qcadev)
 	if (!power->vregs_on)
 		return;
 
-	regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+	if (regulator_bulk_disable(power->num_vregs, power->vreg_bulk))
+		return;
+
 	power->vregs_on = false;
 
 	clk_disable_unprepare(qcadev->susclk);
@@ -2617,23 +2623,6 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 static void qca_serdev_remove(struct serdev_device *serdev)
 {
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
-	struct qca_power *power = qcadev->bt_power;
-
-	switch (qcadev->btsoc_type) {
-	case QCA_WCN3988:
-	case QCA_WCN3990:
-	case QCA_WCN3991:
-	case QCA_WCN3998:
-	case QCA_WCN6750:
-	case QCA_QCA2066:
-	case QCA_WCN6855:
-	case QCA_WCN7850:
-		if (power->vregs_on)
-			qca_power_off(&qcadev->serdev_hu);
-		break;
-	default:
-		break;
-	}
 
 	hci_uart_unregister_device(&qcadev->serdev_hu);
 }
