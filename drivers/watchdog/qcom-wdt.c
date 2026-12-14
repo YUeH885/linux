@@ -107,6 +107,8 @@ static int qcom_wdt_set_timeout(struct watchdog_device *wdd,
 				unsigned int timeout)
 {
 	wdd->timeout = timeout;
+	if (wdd->pretimeout >= timeout)
+		wdd->pretimeout = timeout ? timeout - 1 : 0;
 	return qcom_wdt_start(wdd);
 }
 
@@ -340,6 +342,13 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
 
 	/*
+	 * Leave enough headroom between bark and hardware bite for panic()
+	 * (including smp_send_stop() and synchronous pstore_blk UFS flush).
+	 */
+	if (wdt->wdd.info == &qcom_wdt_pt_info)
+		wdt->wdd.pretimeout = min(10U, wdt->wdd.timeout / 2);
+
+	/*
 	 * If WDT is already running, call WDT start which
 	 * will stop the WDT, set timeouts as bootloader
 	 * might use different ones and set running bit
@@ -349,6 +358,8 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		qcom_wdt_start(&wdt->wdd);
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
+
+	watchdog_stop_on_reboot(&wdt->wdd);
 
 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
 	if (ret)
@@ -362,7 +373,12 @@ static int __maybe_unused qcom_wdt_suspend(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	/*
+	 * The watchdog counts from the always-on sleep clock while the
+	 * platform sleeps and cannot be fed, so stop it even when only the
+	 * hardware is running without a userspace owner.
+	 */
+	if (watchdog_hw_running(&wdt->wdd))
 		qcom_wdt_stop(&wdt->wdd);
 
 	return 0;
@@ -372,7 +388,7 @@ static int __maybe_unused qcom_wdt_resume(struct device *dev)
 {
 	struct qcom_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_hw_running(&wdt->wdd))
 		qcom_wdt_start(&wdt->wdd);
 
 	return 0;
