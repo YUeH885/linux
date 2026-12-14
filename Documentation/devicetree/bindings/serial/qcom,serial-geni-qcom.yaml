@@ -27,12 +27,18 @@ properties:
     const: se
 
   interconnects:
-    maxItems: 2
+    minItems: 2
+    items:
+      - description: QUP core path
+      - description: CPU to QUP configuration path
+      - description: QUP to memory path for DMA transfers
 
   interconnect-names:
+    minItems: 2
     items:
       - const: qup-core
       - const: qup-config
+      - const: qup-memory
 
   interrupts:
     minItems: 1
