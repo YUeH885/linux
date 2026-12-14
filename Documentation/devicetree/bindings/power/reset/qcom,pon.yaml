@@ -23,6 +23,7 @@ properties:
           - qcom,pm8941-pon
           - qcom,pms405-pon
           - qcom,pm8998-pon
+          - qcom,pm8150b-pon
           - qcom,pmk8350-pon
       - items:
           - const: qcom,pmm8654au-pon
@@ -54,6 +55,22 @@ properties:
     type: object
     $ref: /schemas/watchdog/qcom,pm8916-wdt.yaml
 
+  qcom,kpdpwr-resin-s1-ms:
+    maximum: 10256
+    description:
+      Stage 1 timer for the combined power and resin key reset. The delay is
+      rounded up to the next hardware timer setting.
+
+  qcom,s3-debounce:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 2, 4, 8, 16, 32, 64, 128]
+    description: Time in seconds the selected reset inputs must be held.
+
+  qcom,s3-src:
+    $ref: /schemas/types.yaml#/definitions/string
+    enum: [kpdpwr, resin, kpdpwr-and-resin, kpdpwr-or-resin]
+    description: Input selection for the PMIC stage 3 reset.
+
 required:
   - compatible
   - reg
@@ -65,6 +82,29 @@ patternProperties:
 unevaluatedProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: qcom,pm8998-pon
+    then:
+      properties:
+        qcom,kpdpwr-resin-s1-ms: false
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - qcom,pm8998-pon
+                - qcom,pm8150b-pon
+    then:
+      properties:
+        qcom,s3-debounce: false
+        qcom,s3-src: false
+
   - if:
       properties:
         compatible:
@@ -91,12 +131,14 @@ allOf:
       patternProperties:
         "^mode-.*$": false
 
-    # Special case for pm8941, which doesn't store reset mode
+    # Special cases without a reboot-mode register
   - if:
       properties:
         compatible:
           contains:
-            const: qcom,pm8941-pon
+            enum:
+              - qcom,pm8941-pon
+              - qcom,pm8150b-pon
     then:
       properties:
         reg:
