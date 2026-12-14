@@ -39,6 +39,7 @@ enum tee_dma_heap_id {
 	TEE_DMA_HEAP_SECURE_VIDEO_PLAY = 1,
 	TEE_DMA_HEAP_TRUSTED_UI,
 	TEE_DMA_HEAP_SECURE_VIDEO_RECORD,
+	TEE_DMA_HEAP_CDSP,
 };
 
 /**
@@ -219,6 +220,17 @@ int tee_device_register_dma_heap(struct tee_device *teedev,
 				 enum tee_dma_heap_id id,
 				 struct tee_protmem_pool *pool);
 void tee_device_put_all_dma_heaps(struct tee_device *teedev);
+
+#if IS_REACHABLE(CONFIG_TEE) && IS_ENABLED(CONFIG_TEE_DMABUF_HEAPS)
+bool tee_dma_buf_is_from_heap(const struct dma_buf *dmabuf,
+			      enum tee_dma_heap_id id);
+#else
+static inline bool tee_dma_buf_is_from_heap(const struct dma_buf *dmabuf,
+					   enum tee_dma_heap_id id)
+{
+	return false;
+}
+#endif
 
 /**
  * tee_device_get() - Increment the user count for a tee_device
