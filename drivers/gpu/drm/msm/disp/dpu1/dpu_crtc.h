@@ -146,6 +146,8 @@ struct dpu_crtc_frame_event {
  * @frame_event_list : available frame event list
  * @spin_lock     : spin lock for frame event, transaction status, etc...
  * @frame_done_comp    : for frame_event_done synchronization
+ * @kickoff_worker : real-time worker for command mode kickoff
+ * @kickoff_work   : kickoff work serialized by the MSM commit lock
  * @event_thread  : Pointer to event handler thread
  * @event_worker  : Event worker queue
  * @event_lock    : Spinlock around event handling code
@@ -176,6 +178,8 @@ struct dpu_crtc {
 	struct list_head frame_event_list;
 	spinlock_t spin_lock;
 	struct completion frame_done_comp;
+	struct kthread_worker *kickoff_worker;
+	struct kthread_work kickoff_work;
 
 	/* for handling internal event thread */
 	spinlock_t event_lock;
