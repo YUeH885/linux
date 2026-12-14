@@ -165,6 +165,19 @@ static const struct dma_buf_ops tee_heap_buf_ops = {
 	.release = tee_heap_buf_free,
 };
 
+bool tee_dma_buf_is_from_heap(const struct dma_buf *dmabuf,
+			      enum tee_dma_heap_id id)
+{
+	const struct tee_heap_buffer *buf;
+
+	if (dmabuf->ops != &tee_heap_buf_ops)
+		return false;
+
+	buf = dmabuf->priv;
+	return buf->heap->id == id;
+}
+EXPORT_SYMBOL_GPL(tee_dma_buf_is_from_heap);
+
 static struct dma_buf *tee_dma_heap_alloc(struct dma_heap *heap,
 					  unsigned long len, u32 fd_flags,
 					  u64 heap_flags)
@@ -236,6 +249,8 @@ static const char *heap_id_2_name(enum tee_dma_heap_id id)
 		return "protected,trusted-ui";
 	case TEE_DMA_HEAP_SECURE_VIDEO_RECORD:
 		return "protected,secure-video-record";
+	case TEE_DMA_HEAP_CDSP:
+		return "protected,cdsp";
 	default:
 		return NULL;
 	}
