@@ -288,6 +288,10 @@ static bool thermal_of_get_cooling_spec(struct device_node *map_np, int index,
 		c->lower = cooling_spec.args[1];
 		c->upper = cooling_spec.args[2];
 	}
+	if (c->lower == THERMAL_MAX_LIMIT)
+		c->lower = cdev->max_state;
+	if (c->upper == THERMAL_MAX_LIMIT)
+		c->upper = cdev->max_state;
 	c->weight = weight;
 
 	return true;
