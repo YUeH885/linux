@@ -160,7 +160,13 @@ static int sdam_probe(struct platform_device *pdev)
 	sdam->sdam_config.owner = THIS_MODULE;
 	sdam->sdam_config.add_legacy_fixed_of_cells = true;
 	sdam->sdam_config.stride = 1;
-	sdam->sdam_config.size = sdam->size;
+	/*
+	 * SDAM cells address peripheral register offsets starting at
+	 * SDAM_MEM_START (plus PBS trigger registers), whereas sdam->size
+	 * only reports the RAM window length.
+	 */
+	sdam->sdam_config.size = max_t(unsigned int, SDAM_MEM_START + sdam->size,
+				       SDAM_PBS_TRIG_CLR + 1);
 	sdam->sdam_config.word_size = 1;
 	sdam->sdam_config.reg_read = sdam_read;
 	sdam->sdam_config.reg_write = sdam_write;
