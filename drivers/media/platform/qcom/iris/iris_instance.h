@@ -26,6 +26,7 @@ struct iris_hfi_session_ops;
  * @kref: reference count, keeps the instance alive while the IRQ thread uses it
  * @core: pointer to core structure
  * @session_id: id of current video session
+ * @session_closed: session end command has been submitted
  * @hfi_session_ops: iris HFI session ops
  * @ctx_q_lock: lock to serialize queues related ioctls
  * @lock: lock to seralise forward and reverse threads
@@ -74,6 +75,8 @@ struct iris_inst {
 	struct kref			kref;
 	struct iris_core		*core;
 	u32				session_id;
+	bool				session_closed;
+	bool				closing;
 	const struct iris_hfi_session_ops	*hfi_session_ops;
 	struct mutex			ctx_q_lock;/* lock to serialize queues related ioctls */
 	struct mutex			lock; /* lock to serialize forward and reverse threads */
@@ -116,5 +119,28 @@ struct iris_inst {
 	u32				hfi_layer_type;
 	u32				hfi_layer_count;
 };
+
+static inline struct platform_inst_caps *iris_get_codec_caps(struct iris_inst *inst, u32 codec)
+{
+	u32 domain = inst->domain;
+	unsigned int i;
+
+	if (codec == V4L2_PIX_FMT_NV12 || codec == V4L2_PIX_FMT_P010 ||
+	    codec == V4L2_PIX_FMT_QC08C || codec == V4L2_PIX_FMT_QC10C)
+		codec = inst->codec;
+
+	for (i = 0; i < ARRAY_SIZE(inst->core->codec_caps); i++) {
+		struct iris_codec_caps *caps = &inst->core->codec_caps[i];
+
+		if (caps->codec == codec && caps->domain == domain)
+			return &caps->limits;
+	}
+	return inst->core->iris_platform_data->inst_caps;
+}
+
+static inline struct platform_inst_caps *iris_get_inst_caps(struct iris_inst *inst)
+{
+	return iris_get_codec_caps(inst, inst->codec);
+}
 
 #endif

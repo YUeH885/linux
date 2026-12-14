@@ -118,6 +118,11 @@ err_disable_power:
 }
 
 const struct vpu_ops iris_vpu_ar50lt_ops = {
+	.boot_firmware = iris_vpu2_boot_firmware,
+	.raise_interrupt = iris_vpu2_raise_interrupt,
+	.clear_interrupt = iris_vpu2_clear_interrupt,
+	.watchdog = iris_vpu2_watchdog,
+	.prepare_pc = iris_vpu2_prepare_pc,
 	.power_off_hw = iris_vpu_ar50lt_power_off_hw,
 	.power_on_hw = iris_vpu_ar50lt_power_on_hw,
 	.power_off_controller = iris_vpu_ar50lt_power_off_controller,

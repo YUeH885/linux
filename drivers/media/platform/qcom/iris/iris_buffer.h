@@ -9,6 +9,7 @@
 #include <media/videobuf2-v4l2.h>
 
 struct iris_inst;
+struct iris_secure_buffer;
 
 #define to_iris_buffer(ptr)	container_of(ptr, struct iris_buffer, vb2)
 
@@ -55,6 +56,7 @@ enum iris_buffer_type {
  * BUF_ATTR_QUEUED: buffers submitted to firmware.
  * BUF_ATTR_DEQUEUED: buffers received from firmware.
  * BUF_ATTR_BUFFER_DONE: buffers sent back to vb2.
+ * BUF_ATTR_READ_ONLY: capture buffer still held as a firmware reference.
  */
 enum iris_buffer_attributes {
 	BUF_ATTR_DEFERRED		= BIT(0),
@@ -62,6 +64,7 @@ enum iris_buffer_attributes {
 	BUF_ATTR_QUEUED			= BIT(2),
 	BUF_ATTR_DEQUEUED		= BIT(3),
 	BUF_ATTR_BUFFER_DONE		= BIT(4),
+	BUF_ATTR_READ_ONLY		= BIT(5),
 };
 
 /**
@@ -79,6 +82,7 @@ enum iris_buffer_attributes {
  * @device_addr: device address of the buffer
  * @kvaddr: kernel virtual address of the buffer
  * @dma_attrs: dma attributes
+ * @secure: protected allocation owned by the CP non-pixel VMID
  * @flags: buffer flags. It is represented as bit masks.
  * @timestamp: timestamp of the buffer in nano seconds (ns)
  * @attr: enum for iris buffer attributes
@@ -96,6 +100,7 @@ struct iris_buffer {
 	dma_addr_t			device_addr;
 	void				*kvaddr;
 	unsigned long			dma_attrs;
+	struct iris_secure_buffer	*secure;
 	u32				flags; /* V4L2_BUF_FLAG_* */
 	u64				timestamp;
 	enum iris_buffer_attributes	attr;

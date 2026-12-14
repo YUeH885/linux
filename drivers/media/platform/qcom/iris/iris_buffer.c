@@ -9,6 +9,7 @@
 #include "iris_buffer.h"
 #include "iris_instance.h"
 #include "iris_power.h"
+#include "iris_secure_buffer.h"
 #include "iris_vpu_buffer.h"
 
 #define PIXELS_4K 4096
@@ -392,7 +393,7 @@ static u32 iris_yuv_buffer_size_qc10c(struct iris_inst *inst)
 
 static u32 iris_dec_bitstream_buffer_size(struct iris_inst *inst)
 {
-	struct platform_inst_caps *caps = inst->core->iris_platform_data->inst_caps;
+	struct platform_inst_caps *caps = iris_get_inst_caps(inst);
 	u32 base_res_mbs = NUM_MBS_4K;
 	u32 frame_size, num_mbs;
 	u32 div_factor = 2;
@@ -473,6 +474,8 @@ int iris_get_buffer_size(struct iris_inst *inst,
 		case BUF_INPUT:
 			if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)
 				return iris_yuv_buffer_size_qc08c(inst);
+			else if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
+				return iris_yuv_buffer_size_p010(inst);
 			else
 				return iris_yuv_buffer_size_nv12(inst);
 		case BUF_OUTPUT:
@@ -486,10 +489,14 @@ int iris_get_buffer_size(struct iris_inst *inst,
 static void iris_fill_internal_buf_info(struct iris_inst *inst,
 					enum iris_buffer_type buffer_type)
 {
+	const struct iris_firmware_desc *desc = inst->core->iris_firmware_desc;
 	struct iris_buffers *buffers = &inst->buffers[buffer_type];
 
-	buffers->size = inst->core->iris_firmware_desc->get_vpu_buffer_size(inst, buffer_type);
-	buffers->min_count = iris_vpu_buf_count(inst, buffer_type);
+	buffers->size = desc->get_vpu_buffer_size(inst, buffer_type);
+	if (desc->get_vpu_buffer_count)
+		buffers->min_count = desc->get_vpu_buffer_count(inst, buffer_type);
+	else
+		buffers->min_count = iris_vpu_buf_count(inst, buffer_type);
 }
 
 static void iris_get_int_buf_tbl(struct iris_inst *inst, u32 plane,
@@ -533,6 +540,7 @@ static int iris_create_internal_buffer(struct iris_inst *inst,
 	struct iris_buffers *buffers = &inst->buffers[buffer_type];
 	struct iris_core *core = inst->core;
 	struct iris_buffer *buffer;
+	int ret;
 
 	if (!buffers->size)
 		return 0;
@@ -545,11 +553,23 @@ static int iris_create_internal_buffer(struct iris_inst *inst,
 	buffer->type = buffer_type;
 	buffer->index = index;
 	buffer->buffer_size = buffers->size;
+	if (inst->domain == ENCODER && buffer_type == BUF_ARP &&
+	    core->iris_platform_data->secure_arp) {
+		ret = iris_secure_buffer_alloc(core, buffer);
+		if (ret) {
+			kfree(buffer);
+			return ret;
+		}
+		list_add_tail(&buffer->list, &buffers->list);
+		return 0;
+	}
 	buffer->dma_attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
 
 	buffer->kvaddr = dma_alloc_attrs(core->dev, buffer->buffer_size,
 					 &buffer->device_addr, GFP_KERNEL, buffer->dma_attrs);
 	if (!buffer->kvaddr) {
+		dev_err(core->dev, "failed to allocate internal buffer: type=%u size=%zu index=%u\n",
+			buffer_type, buffer->buffer_size, index);
 		kfree(buffer);
 		return -ENOMEM;
 	}
@@ -585,12 +605,21 @@ int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	int ret;
 
+	if (buf->attr & BUF_ATTR_READ_ONLY) {
+		buf->attr |= BUF_ATTR_DEFERRED;
+		return 0;
+	}
+
 	ret = hfi_ops->session_queue_buf(inst, buf);
 	if (ret)
 		return ret;
 
 	buf->attr &= ~BUF_ATTR_DEFERRED;
-	buf->attr |= BUF_ATTR_QUEUED;
+	if (!(buf->attr & BUF_ATTR_BUFFER_DONE)) {
+		buf->attr |= BUF_ATTR_QUEUED;
+		if (inst->domain == DECODER && buf->type == BUF_INPUT)
+			iris_power_mark_busy(inst);
+	}
 
 	return 0;
 }
@@ -653,8 +682,12 @@ void iris_destroy_internal_buffer(struct iris_inst *inst, struct iris_buffer *bu
 	struct iris_core *core = inst->core;
 
 	list_del(&buffer->list);
-	dma_free_attrs(core->dev, buffer->buffer_size, buffer->kvaddr,
-		       buffer->device_addr, buffer->dma_attrs);
+	if (buffer->secure) {
+		iris_secure_buffer_free(core, buffer);
+	} else {
+		dma_free_attrs(core->dev, buffer->buffer_size, buffer->kvaddr,
+			       buffer->device_addr, buffer->dma_attrs);
+	}
 	kfree(buffer);
 }
 
@@ -751,11 +784,31 @@ int iris_alloc_and_queue_persist_bufs(struct iris_inst *inst, enum iris_buffer_t
 {
 	struct iris_buffers *buffers = &inst->buffers[buffer_type];
 	struct iris_buffer *buffer, *next;
+	u32 count = 0, i;
+	bool reusable = true;
 	int ret;
-	u32 i;
 
-	if (!list_empty(&buffers->list))
-		return 0;
+	if (!list_empty(&buffers->list)) {
+		/* Other HFI generations release internal buffers asynchronously. */
+		if (!inst->core->iris_firmware_data->hfi_4xx)
+			return 0;
+
+		iris_fill_internal_buf_info(inst, buffer_type);
+		list_for_each_entry(buffer, &buffers->list, list) {
+			reusable &= buffer->buffer_size >= buffers->size;
+			count++;
+		}
+
+		if (reusable && count >= buffers->min_count)
+			return 0;
+
+		ret = iris_release_internal_buffers(inst, buffer_type);
+		if (ret)
+			return ret;
+
+		list_for_each_entry_safe(buffer, next, &buffers->list, list)
+			iris_destroy_internal_buffer(inst, buffer);
+	}
 
 	iris_fill_internal_buf_info(inst, buffer_type);
 
@@ -832,6 +885,9 @@ void iris_vb2_queue_error(struct iris_inst *inst)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct vb2_queue *q;
 
+	if (inst->closing || !m2m_ctx)
+		return;
+
 	q = v4l2_m2m_get_src_vq(m2m_ctx);
 	vb2_queue_error(q);
 	q = v4l2_m2m_get_dst_vq(m2m_ctx);
@@ -870,12 +926,27 @@ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
 	vbuf->timecode = inst->tss[inst->metadata_idx].tc;
 }
 
+static void iris_check_decoder_idle(struct iris_inst *inst)
+{
+	struct v4l2_m2m_buffer *buffer, *n;
+
+	v4l2_m2m_for_each_src_buf_safe(inst->m2m_ctx, buffer, n) {
+		if (to_iris_buffer(&buffer->vb)->attr & BUF_ATTR_QUEUED)
+			return;
+	}
+
+	iris_power_mark_idle(inst);
+}
+
 int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf;
 	struct vb2_buffer *vb2;
 	u32 type, state;
+
+	if (inst->closing || !m2m_ctx)
+		return -EINVAL;
 
 	switch (buf->type) {
 	case BUF_INPUT:
@@ -892,6 +963,9 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 	if (!vbuf)
 		return -EINVAL;
 
+	if (inst->domain == DECODER && buf->type == BUF_INPUT)
+		iris_check_decoder_idle(inst);
+
 	vb2 = &vbuf->vb2_buf;
 
 	vbuf->flags |= buf->flags;
@@ -899,7 +973,8 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 	if (buf->flags & V4L2_BUF_FLAG_ERROR) {
 		state = VB2_BUF_STATE_ERROR;
 		vb2_set_plane_payload(vb2, 0, 0);
-		vb2->timestamp = 0;
+		/* Preserve the timestamp so clients can match failed pictures. */
+		vb2->timestamp = buf->timestamp;
 		v4l2_m2m_buf_done(vbuf, state);
 		return 0;
 	}
@@ -913,7 +988,7 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 	}
 
 	if (vbuf->flags & V4L2_BUF_FLAG_LAST) {
-		if (!v4l2_m2m_has_stopped(m2m_ctx)) {
+		if (iris_drain_pending(inst) && !v4l2_m2m_has_stopped(m2m_ctx)) {
 			const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
 
 			v4l2_event_queue_fh(&inst->fh, &ev);

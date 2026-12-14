@@ -19,7 +19,7 @@ static int iris_check_inst_mbpf(struct iris_inst *inst)
 	struct platform_inst_caps *caps;
 	u32 mbpf, max_mbpf;
 
-	caps = inst->core->iris_platform_data->inst_caps;
+	caps = iris_get_inst_caps(inst);
 	max_mbpf = caps->max_mbpf;
 	mbpf = iris_get_mbpf(inst);
 	if (mbpf > max_mbpf)
@@ -33,7 +33,7 @@ static int iris_check_resolution_supported(struct iris_inst *inst)
 	u32 width, height, min_width, min_height, max_width, max_height;
 	struct platform_inst_caps *caps;
 
-	caps = inst->core->iris_platform_data->inst_caps;
+	caps = iris_get_inst_caps(inst);
 	width = inst->fmt_src->fmt.pix_mp.width;
 	height = inst->fmt_src->fmt.pix_mp.height;
 
@@ -294,9 +294,11 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb2);
 	struct v4l2_m2m_ctx *m2m_ctx;
 	struct iris_inst *inst;
+	bool queued = false;
 	int ret = 0;
 
 	inst = vb2_get_drv_priv(vb2->vb2_queue);
+	m2m_ctx = inst->m2m_ctx;
 
 	mutex_lock(&inst->lock);
 	if (inst->state == IRIS_INST_ERROR) {
@@ -307,14 +309,13 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 	if (vbuf->field == V4L2_FIELD_ANY)
 		vbuf->field = V4L2_FIELD_NONE;
 
-	m2m_ctx = inst->m2m_ctx;
-
 	if (!vb2->planes[0].bytesused && V4L2_TYPE_IS_OUTPUT(vb2->type)) {
 		ret = -EINVAL;
 		goto exit;
 	}
 
-	if (!inst->last_buffer_dequeued && V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type)) {
+	if (!inst->last_buffer_dequeued && vb2_is_streaming(vb2->vb2_queue) &&
+	    V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type)) {
 		if ((inst->sub_state & IRIS_INST_SUB_DRC &&
 		     inst->sub_state & IRIS_INST_SUB_DRC_LAST) ||
 		    (inst->sub_state & IRIS_INST_SUB_DRAIN &&
@@ -324,7 +325,7 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 			vbuf->field = V4L2_FIELD_NONE;
 			vb2_set_plane_payload(vb2, 0, 0);
 			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
-			if (!v4l2_m2m_has_stopped(m2m_ctx)) {
+			if (iris_drain_pending(inst) && !v4l2_m2m_has_stopped(m2m_ctx)) {
 				v4l2_event_queue_fh(&inst->fh, &eos);
 				v4l2_m2m_mark_stopped(m2m_ctx);
 			}
@@ -334,6 +335,7 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 	}
 
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
+	queued = true;
 
 	if (inst->domain == DECODER)
 		ret = iris_vdec_qbuf(inst, vbuf);
@@ -342,8 +344,15 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 
 exit:
 	if (ret) {
+		if (queued) {
+			if (V4L2_TYPE_IS_OUTPUT(vb2->type))
+				v4l2_m2m_src_buf_remove_by_idx(m2m_ctx, vb2->index);
+			else
+				v4l2_m2m_dst_buf_remove_by_idx(m2m_ctx, vb2->index);
+		}
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
-		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+		vb2_buffer_done(vb2, vb2->vb2_queue->start_streaming_called ?
+				VB2_BUF_STATE_ERROR : VB2_BUF_STATE_QUEUED);
 	}
 	mutex_unlock(&inst->lock);
 }

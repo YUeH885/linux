@@ -34,6 +34,12 @@ int iris_get_mbpf(struct iris_inst *inst)
 
 bool iris_split_mode_enabled(struct iris_inst *inst)
 {
+	/* The SM8150 VP9 secondary output can corrupt TP10 luma metadata. */
+	if (inst->core->iris_firmware_data->hfi_4xx &&
+	    inst->codec == V4L2_PIX_FMT_VP9 &&
+	    inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC10C)
+		return false;
+
 	return inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 ||
 		inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C ||
 		inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ||
@@ -82,6 +88,9 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
 		return -ETIMEDOUT;
 	}
 
+	if (inst->state == IRIS_INST_ERROR)
+		return -EIO;
+
 	return 0;
 }
 
@@ -128,12 +137,20 @@ int iris_check_core_mbps(struct iris_inst *inst)
 {
 	struct iris_core *core = inst->core;
 	struct iris_inst *instance;
-	u32 total_mbps = 0, fps = 0;
+	u64 total_mbps = 0, mbps;
+	u32 fps;
 
 	mutex_lock(&core->lock);
 	list_for_each_entry(instance, &core->instances, list) {
+		struct platform_inst_caps *caps = iris_get_inst_caps(instance);
+
 		fps = max(instance->frame_rate, instance->operating_rate);
-		total_mbps += iris_get_mbpf(instance) * fps;
+		mbps = (u64)iris_get_mbpf(instance) * fps;
+		if (caps->max_mbps && mbps > caps->max_mbps) {
+			mutex_unlock(&core->lock);
+			return -ENOMEM;
+		}
+		total_mbps += mbps;
 	}
 	mutex_unlock(&core->lock);
 

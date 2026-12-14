@@ -11,6 +11,7 @@
 #include "iris_common.h"
 #include "iris_ctrls.h"
 #include "iris_instance.h"
+#include "iris_hfi_gen1.h"
 #include "iris_power.h"
 #include "iris_venc.h"
 #include "iris_vpu_buffer.h"
@@ -77,6 +78,8 @@ int iris_venc_inst_init(struct iris_inst *inst)
 	memcpy(&inst->fw_caps[0], &core->inst_fw_caps_enc[0],
 	       INST_FW_CAP_MAX * sizeof(struct platform_inst_fw_cap));
 
+	iris_hfi_gen1_init_inst_caps(inst);
+
 	return iris_ctrls_init(inst);
 }
 
@@ -88,6 +91,7 @@ static const u32 iris_venc_formats_cap[] = {
 static const u32 iris_venc_formats_out[] = {
 	V4L2_PIX_FMT_NV12,
 	V4L2_PIX_FMT_QC08C,
+	V4L2_PIX_FMT_P010,
 };
 
 static const u32 iris_venc_formats_noubwc_out[] = {
@@ -99,6 +103,9 @@ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 	const struct qcom_ubwc_cfg_data *ubwc = inst->core->ubwc_cfg;
 	unsigned int size, i;
 	const u32 *fmt;
+
+	if (pixfmt == V4L2_PIX_FMT_P010 && !inst->core->iris_firmware_data->hfi_4xx)
+		return false;
 
 	switch (type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
@@ -151,6 +158,9 @@ static u32 find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 	}
 
 	if (index >= size)
+		return 0;
+
+	if (fmt[index] == V4L2_PIX_FMT_P010 && !inst->core->iris_firmware_data->hfi_4xx)
 		return 0;
 
 	return fmt[index];
@@ -235,16 +245,15 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 	codec_align = (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC) ? 32 : 16;
 
 	fmt = inst->fmt_dst;
+	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
+	inst->codec = f->fmt.pix_mp.pixelformat;
 	fmt->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	/*
-	 * If output format size != input format size,
-	 * it is considered a scaling case,
-	 * and the scaled size needs to be saved.
-	 */
-	if (f->fmt.pix_mp.width != inst->fmt_src->fmt.pix_mp.width ||
-	    f->fmt.pix_mp.height != inst->fmt_src->fmt.pix_mp.height) {
-		inst->enc_scale_width = f->fmt.pix_mp.width;
-		inst->enc_scale_height = f->fmt.pix_mp.height;
+	inst->enc_scale_width = f->fmt.pix_mp.width;
+	inst->enc_scale_height = f->fmt.pix_mp.height;
+	if (inst->core->iris_firmware_data->hfi_4xx) {
+		fmt->fmt.pix_mp.width = f->fmt.pix_mp.width;
+		fmt->fmt.pix_mp.height = f->fmt.pix_mp.height;
+	} else {
 		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, codec_align);
 		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
 	}
@@ -262,8 +271,6 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 
 	inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 	inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
-	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
-	inst->codec = f->fmt.pix_mp.pixelformat;
 	memcpy(f, fmt, sizeof(struct v4l2_format));
 
 	return 0;
@@ -284,7 +291,9 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 	fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
 	fmt->fmt.pix_mp.num_planes = 1;
 	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
-	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
+	fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
+		f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ?
+		ALIGN(f->fmt.pix_mp.width * 2, 256) : ALIGN(f->fmt.pix_mp.width, 128);
 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
 
 	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
@@ -293,8 +302,8 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 	fmt->fmt.pix_mp.quantization = f->fmt.pix_mp.quantization;
 
 	output_fmt = inst->fmt_dst;
-	output_fmt->fmt.pix_mp.width = fmt->fmt.pix_mp.width;
-	output_fmt->fmt.pix_mp.height = fmt->fmt.pix_mp.height;
+	output_fmt->fmt.pix_mp.width = f->fmt.pix_mp.width;
+	output_fmt->fmt.pix_mp.height = f->fmt.pix_mp.height;
 	output_fmt->fmt.pix_mp.colorspace = fmt->fmt.pix_mp.colorspace;
 	output_fmt->fmt.pix_mp.xfer_func = fmt->fmt.pix_mp.xfer_func;
 	output_fmt->fmt.pix_mp.ycbcr_enc = fmt->fmt.pix_mp.ycbcr_enc;
@@ -312,8 +321,8 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 	    f->fmt.pix_mp.height != inst->crop.height) {
 		inst->crop.top = 0;
 		inst->crop.left = 0;
-		inst->crop.width = fmt->fmt.pix_mp.width;
-		inst->crop.height = fmt->fmt.pix_mp.height;
+		inst->crop.width = f->fmt.pix_mp.width;
+		inst->crop.height = f->fmt.pix_mp.height;
 
 		iris_venc_s_fmt_output(inst, output_fmt);
 	}
@@ -394,7 +403,7 @@ int iris_venc_s_selection(struct iris_inst *inst, struct v4l2_selection *s)
 
 int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 {
-	struct platform_inst_caps *caps = inst->core->iris_platform_data->inst_caps;
+	struct platform_inst_caps *caps = iris_get_inst_caps(inst);
 	struct vb2_queue *src_q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
 	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
 	struct v4l2_fract *timeperframe = NULL;
@@ -431,10 +440,13 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 		goto reset_rate;
 	}
 
-	if (is_frame_rate)
+	if (is_frame_rate) {
 		inst->frame_rate = fps;
-	else
+	} else {
 		inst->operating_rate = fps;
+		/* OUTPUT frame interval also defines the coded frame interval. */
+		inst->frame_rate = fps;
+	}
 
 	if ((s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && vb2_is_streaming(src_q)) ||
 	    (s_parm->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && vb2_is_streaming(dst_q))) {
@@ -450,9 +462,8 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 
 reset_rate:
 	if (ret) {
-		if (is_frame_rate)
-			inst->frame_rate = default_rate;
-		else
+		inst->frame_rate = default_rate;
+		if (!is_frame_rate)
 			inst->operating_rate = default_rate;
 	}
 
@@ -478,13 +489,28 @@ int iris_venc_g_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 	return 0;
 }
 
-int iris_venc_streamon_input(struct iris_inst *inst)
+static int iris_venc_prepare_input(struct iris_inst *inst)
 {
 	int ret;
+
+	if (inst->core->iris_firmware_data->hfi_4xx) {
+		bool p010 = inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010;
+		bool main10 = inst->codec == V4L2_PIX_FMT_HEVC &&
+			inst->fw_caps[PROFILE_HEVC].value == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+
+		if (p010 != main10 || inst->fmt_src->fmt.pix_mp.plane_fmt[0].bytesperline > 8192)
+			return -EINVAL;
+	}
 
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
 		return ret;
+
+	if (inst->hfi_session_ops->session_get_buffer_requirements) {
+		ret = inst->hfi_session_ops->session_get_buffer_requirements(inst);
+		if (ret)
+			return ret;
+	}
 
 	ret = iris_alloc_and_queue_persist_bufs(inst, BUF_ARP);
 	if (ret)
@@ -504,6 +530,20 @@ int iris_venc_streamon_input(struct iris_inst *inst)
 	if (ret)
 		return ret;
 
+	return 0;
+}
+
+int iris_venc_streamon_input(struct iris_inst *inst)
+{
+	int ret;
+
+	if (!inst->core->iris_firmware_data->hfi_4xx ||
+	    inst->state == IRIS_INST_OUTPUT_STREAMING) {
+		ret = iris_venc_prepare_input(inst);
+		if (ret)
+			return ret;
+	}
+
 	return iris_process_streamon_input(inst);
 }
 
@@ -511,9 +551,24 @@ int iris_venc_streamon_output(struct iris_inst *inst)
 {
 	int ret;
 
+	if (inst->core->iris_firmware_data->hfi_4xx) {
+		if (inst->state == IRIS_INST_INPUT_STREAMING) {
+			ret = iris_venc_prepare_input(inst);
+			if (ret)
+				return ret;
+		}
+		return iris_process_streamon_output(inst);
+	}
+
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	if (ret)
 		goto error;
+
+	if (inst->hfi_session_ops->session_get_buffer_requirements) {
+		ret = inst->hfi_session_ops->session_get_buffer_requirements(inst);
+		if (ret)
+			goto error;
+	}
 
 	ret = iris_alloc_and_queue_persist_bufs(inst, BUF_ARP);
 	if (ret)
@@ -560,7 +615,7 @@ int iris_venc_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		iris_set_ts_metadata(inst, vbuf);
 
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, vb2->type);
-	if (!vb2_is_streaming(q)) {
+	if (!vb2_is_streaming(q) || inst->state != IRIS_INST_STREAMING) {
 		buf->attr |= BUF_ATTR_DEFERRED;
 		return 0;
 	}

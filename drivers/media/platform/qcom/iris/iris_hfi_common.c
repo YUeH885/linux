@@ -74,6 +74,16 @@ u32 iris_hfi_get_v4l2_matrix_coefficients(u32 hfi_coefficients)
 	}
 }
 
+static int iris_hfi_enable_subcaches(struct iris_core *core)
+{
+	iris_enable_llcc(core);
+
+	if (core->hfi_sys_ops->sys_set_subcaches)
+		return core->hfi_sys_ops->sys_set_subcaches(core);
+
+	return 0;
+}
+
 int iris_hfi_core_init(struct iris_core *core)
 {
 	const struct iris_hfi_sys_ops *hfi_ops = core->hfi_sys_ops;
@@ -87,7 +97,11 @@ int iris_hfi_core_init(struct iris_core *core)
 	if (ret)
 		return ret;
 
-	return hfi_ops->sys_interframe_powercollapse(core);
+	ret = hfi_ops->sys_interframe_powercollapse(core);
+	if (ret)
+		return ret;
+
+	return iris_hfi_enable_subcaches(core);
 }
 
 irqreturn_t iris_hfi_isr(int irq, void *data)
@@ -105,6 +119,10 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 		return IRQ_NONE;
 
 	mutex_lock(&core->lock);
+	if (!core->power_enabled) {
+		mutex_unlock(&core->lock);
+		goto reenable_irq;
+	}
 	pm_runtime_mark_last_busy(core->dev);
 	iris_vpu_clear_interrupt(core);
 	mutex_unlock(&core->lock);
@@ -112,6 +130,7 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 	if (core->hfi_sys_ops)
 		core->hfi_sys_ops->sys_hfi_response_handler(core);
 
+reenable_irq:
 	if (!iris_vpu_watchdog(core, core->intr_status))
 		enable_irq(irq);
 
@@ -138,7 +157,10 @@ int iris_hfi_pm_suspend(struct iris_core *core)
 	return 0;
 
 error:
-	dev_err(core->dev, "failed to suspend\n");
+	if (ret == -EAGAIN)
+		dev_dbg(core->dev, "firmware is not ready to suspend\n");
+	else
+		dev_err(core->dev, "failed to suspend: %d\n", ret);
 
 	return ret;
 }
@@ -169,6 +191,10 @@ int iris_hfi_pm_resume(struct iris_core *core)
 		vpu_ops->disable_arp(core);
 
 	ret = ops->sys_interframe_powercollapse(core);
+	if (ret)
+		goto err_suspend_hw;
+
+	ret = iris_hfi_enable_subcaches(core);
 	if (ret)
 		goto err_suspend_hw;
 

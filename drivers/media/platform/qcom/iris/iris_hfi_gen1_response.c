@@ -4,16 +4,18 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/overflow.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "iris_hfi_gen1.h"
 #include "iris_hfi_gen1_defines.h"
+#include "iris_vpu_common.h"
 #include "iris_instance.h"
 #include "iris_vdec.h"
 #include "iris_vpu_buffer.h"
 
-static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
-					      struct hfi_msg_event_notify_pkt *pkt)
+static int iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
+					     struct hfi_msg_event_notify_pkt *pkt)
 {
 	struct v4l2_pix_format_mplane *pixmp_ip = &inst->fmt_src->fmt.pix_mp;
 	struct v4l2_pix_format_mplane *pixmp_op = &inst->fmt_dst->fmt.pix_mp;
@@ -34,82 +36,141 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 	struct hfi_framesize *frame_sz;
 	struct vb2_queue *dst_q;
 	struct v4l2_ctrl *ctrl;
-	u32 full_range, ptype;
+	u32 full_range, ptype, property_size;
+	u32 luma_depth, chroma_depth;
+	bool is_10bit;
+	u32 remaining = pkt->shdr.hdr.size - sizeof(*pkt);
+	bool hfi_4xx = core->iris_firmware_data->hfi_4xx;
 
-	do {
+	while (num_properties_changed--) {
+		if (remaining < sizeof(u32))
+			return -EBADMSG;
 		ptype = *((u32 *)data_ptr);
+		data_ptr += sizeof(u32);
+		remaining -= sizeof(u32);
 		switch (ptype) {
 		case HFI_PROPERTY_PARAM_FRAME_SIZE:
-			data_ptr += sizeof(u32);
+			property_size = sizeof(*frame_sz);
+			break;
+		case HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT:
+			property_size = sizeof(*profile_level);
+			break;
+		case HFI_PROPERTY_PARAM_VDEC_PIXEL_BITDEPTH:
+			property_size = sizeof(*pixel_depth);
+			break;
+		case HFI_PROPERTY_PARAM_VDEC_PIC_STRUCT:
+			property_size = sizeof(*pic_struct);
+			break;
+		case HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE:
+			property_size = sizeof(*colour_info);
+			break;
+		case HFI_PROPERTY_CONFIG_VDEC_ENTROPY:
+			property_size = sizeof(u32);
+			break;
+		case HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS:
+			property_size = sizeof(*bufreq);
+			break;
+		case HFI_INDEX_EXTRADATA_INPUT_CROP:
+			property_size = sizeof(*crop);
+			break;
+		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS:
+			property_size = sizeof(*iris_vpu_dpb_count);
+			break;
+		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS_4XX:
+			property_size = 3 * sizeof(u32);
+			break;
+		default:
+			dev_err(core->dev, "unknown sequence property %#x\n", ptype);
+			return -EINVAL;
+		}
+		if (remaining < property_size)
+			return -EBADMSG;
+
+		switch (ptype) {
+		case HFI_PROPERTY_PARAM_FRAME_SIZE:
 			frame_sz = (struct hfi_framesize *)data_ptr;
 			event.width = frame_sz->width;
 			event.height = frame_sz->height;
-			data_ptr += sizeof(*frame_sz);
 			break;
 		case HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT:
-			data_ptr += sizeof(u32);
 			profile_level = (struct hfi_profile_level *)data_ptr;
 			event.profile = profile_level->profile;
 			event.level = profile_level->level;
-			data_ptr += sizeof(*profile_level);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_PIXEL_BITDEPTH:
-			data_ptr += sizeof(u32);
 			pixel_depth = (struct hfi_bit_depth *)data_ptr;
 			event.bit_depth = pixel_depth->bit_depth;
-			data_ptr += sizeof(*pixel_depth);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_PIC_STRUCT:
-			data_ptr += sizeof(u32);
 			pic_struct = (struct hfi_pic_struct *)data_ptr;
 			event.pic_struct = pic_struct->progressive_only;
-			data_ptr += sizeof(*pic_struct);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE:
-			data_ptr += sizeof(u32);
 			colour_info = (struct hfi_colour_space *)data_ptr;
 			event.colour_space = colour_info->colour_space;
-			data_ptr += sizeof(*colour_info);
 			break;
 		case HFI_PROPERTY_CONFIG_VDEC_ENTROPY:
-			data_ptr += sizeof(u32);
 			event.entropy_mode = *(u32 *)data_ptr;
-			data_ptr += sizeof(u32);
 			break;
 		case HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS:
-			data_ptr += sizeof(u32);
 			bufreq = (struct hfi_buffer_requirements *)data_ptr;
-			event.buf_count = bufreq->count_min;
-			data_ptr += sizeof(*bufreq);
+			event.buf_count = hfi_4xx ? bufreq->hold_count : bufreq->count_min;
 			break;
 		case HFI_INDEX_EXTRADATA_INPUT_CROP:
-			data_ptr += sizeof(u32);
 			crop = (struct hfi_extradata_input_crop *)data_ptr;
 			event.input_crop.left = crop->left;
 			event.input_crop.top = crop->top;
 			event.input_crop.width = crop->width;
 			event.input_crop.height = crop->height;
-			data_ptr += sizeof(*crop);
 			break;
 		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS:
-			data_ptr += sizeof(u32);
 			iris_vpu_dpb_count = (struct hfi_dpb_counts *)data_ptr;
 			event.buf_count = iris_vpu_dpb_count->fw_min_count;
-			data_ptr += sizeof(*iris_vpu_dpb_count);
+			break;
+		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS_4XX:
+			/* HFI 4XX carries the firmware minimum in buffer requirements. */
 			break;
 		default:
 			break;
 		}
-		num_properties_changed--;
-	} while (num_properties_changed > 0);
+		data_ptr += property_size;
+		remaining -= property_size;
+	}
+
+	if (!event.width || !event.height ||
+	    event.width > iris_get_inst_caps(inst)->max_frame_width ||
+	    event.height > iris_get_inst_caps(inst)->max_frame_height ||
+	    event.buf_count > VIDEO_MAX_FRAME)
+		return -EINVAL;
+
+	luma_depth = event.bit_depth & 0xffff;
+	chroma_depth = (event.bit_depth >> 16) & 0xffff;
+	if (luma_depth > HFI_BITDEPTH_10 || chroma_depth > HFI_BITDEPTH_10 || !event.pic_struct) {
+		dev_err(core->dev, "unsupported content, bit depth: %x, pic_struct = %x\n",
+			event.bit_depth, event.pic_struct);
+		return -EINVAL;
+	}
+
+	dev_dbg(core->dev, "source change: %ux%u depth=%u progressive=%u buffers=%u\n",
+		event.width, event.height, event.bit_depth, event.pic_struct, event.buf_count);
+
+	is_10bit = luma_depth != HFI_BITDEPTH_8 || chroma_depth != HFI_BITDEPTH_8;
+	if (is_10bit) {
+		inst->fw_caps[BIT_DEPTH].value = BIT_DEPTH_10;
+		if (pixmp_op->pixelformat != V4L2_PIX_FMT_P010 &&
+		    pixmp_op->pixelformat != V4L2_PIX_FMT_QC10C)
+			pixmp_op->pixelformat = V4L2_PIX_FMT_P010;
+	} else {
+		inst->fw_caps[BIT_DEPTH].value = BIT_DEPTH_8;
+		if (pixmp_op->pixelformat != V4L2_PIX_FMT_NV12 &&
+		    pixmp_op->pixelformat != V4L2_PIX_FMT_QC08C)
+			pixmp_op->pixelformat = V4L2_PIX_FMT_NV12;
+	}
 
 	pixmp_ip->width = event.width;
 	pixmp_ip->height = event.height;
 
-	pixmp_op->width = ALIGN(event.width, 128);
-	pixmp_op->height = ALIGN(event.height, 32);
-	pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width, 128);
-	pixmp_op->plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
+	iris_vdec_set_output_format(inst, event.width, event.height);
 
 	matrix_coeff =  FIELD_GET(GENMASK(7, 0), event.colour_space);
 	transfer_char = FIELD_GET(GENMASK(15, 8), event.colour_space);
@@ -165,22 +226,20 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 	dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
 	dst_q->min_reqbufs_allocation = inst->buffers[BUF_OUTPUT].min_count;
 
-	if (event.bit_depth || !event.pic_struct) {
-		dev_err(core->dev, "unsupported content, bit depth: %x, pic_struct = %x\n",
-			event.bit_depth, event.pic_struct);
-		iris_inst_change_state(inst, IRIS_INST_ERROR);
-	}
+	return 0;
 }
 
 static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 					    struct hfi_msg_event_notify_pkt *pkt)
 {
 	struct hfi_session_flush_pkt flush_pkt;
+	struct v4l2_pix_format_mplane output_format = inst->fmt_dst->fmt.pix_mp;
+	bool early_capture = inst->core->iris_firmware_data->hfi_4xx &&
+		!inst->fw_min_count && inst->state == IRIS_INST_STREAMING;
 	u32 num_properties_changed;
 	int ret;
 
-	ret = iris_inst_sub_state_change_drc(inst);
-	if (ret)
+	if (inst->closing || !inst->m2m_ctx)
 		return;
 
 	switch (pkt->event_data1) {
@@ -188,17 +247,53 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 	case HFI_EVENT_DATA_SEQUENCE_CHANGED_INSUFFICIENT_BUF_RESOURCES:
 		break;
 	default:
+		dev_err(inst->core->dev, "unhandled sequence changed data1: %#x\n",
+			pkt->event_data1);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return;
 	}
 
 	num_properties_changed = pkt->event_data2;
 	if (!num_properties_changed) {
+		dev_err(inst->core->dev, "num_properties_changed is 0\n");
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return;
 	}
 
-	iris_hfi_gen1_read_changed_params(inst, pkt);
+	ret = iris_hfi_gen1_read_changed_params(inst, pkt);
+	if (ret) {
+		dev_err(inst->core->dev, "invalid sequence change response: %d\n", ret);
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+		iris_vb2_queue_error(inst);
+		return;
+	}
+	complete_all(&to_iris_inst_hfi_gen1(inst)->initial_src_change);
+
+	/* CAPTURE may already be streaming when the first header is parsed. */
+	if (early_capture &&
+	    pkt->event_data1 == HFI_EVENT_DATA_SEQUENCE_CHANGED_SUFFICIENT_BUF_RESOURCES &&
+	    output_format.pixelformat == inst->fmt_dst->fmt.pix_mp.pixelformat &&
+	    output_format.width == inst->fmt_dst->fmt.pix_mp.width &&
+	    output_format.height == inst->fmt_dst->fmt.pix_mp.height &&
+	    output_format.plane_fmt[0].sizeimage ==
+		inst->fmt_dst->fmt.pix_mp.plane_fmt[0].sizeimage) {
+		iris_vdec_src_change(inst);
+		ret = inst->hfi_session_ops->session_resume_drc(inst,
+						V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+		if (ret) {
+			iris_inst_change_state(inst, IRIS_INST_ERROR);
+			iris_vb2_queue_error(inst);
+		}
+		return;
+	}
+
+	ret = iris_inst_sub_state_change_drc(inst);
+	if (ret) {
+		dev_err(inst->core->dev, "iris_inst_sub_state_change_drc failed: %d\n", ret);
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+		iris_vb2_queue_error(inst);
+		return;
+	}
 
 	if (inst->state != IRIS_INST_ERROR && !(inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
 
@@ -220,16 +315,29 @@ iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 	struct iris_inst *instance;
 
-	if (pkt->event_id == HFI_EVENT_SYS_ERROR)
-		dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
-			pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
-			pkt->event_data2);
+	if (pkt->event_id != HFI_EVENT_SYS_ERROR) {
+		dev_warn(core->dev, "event %#x for unknown session %#x\n",
+			 pkt->event_id, pkt->shdr.session_id);
+		return;
+	}
 
-	core->state = IRIS_CORE_ERROR;
+	dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
+		pkt->event_id, pkt->shdr.session_id, pkt->event_data1, pkt->event_data2);
+
+	if (core->sfr_vaddr)
+		dev_err(core->dev, "firmware failure: %.*s\n",
+			SFR_SIZE - (u32)sizeof(u32), (char *)core->sfr_vaddr + sizeof(u32));
 
 	mutex_lock(&core->lock);
-	list_for_each_entry(instance, &core->instances, list)
+	core->state = IRIS_CORE_ERROR;
+	complete(&core->core_init_done);
+	list_for_each_entry(instance, &core->instances, list) {
 		iris_inst_change_state(instance, IRIS_INST_ERROR);
+		iris_vb2_queue_error(instance);
+		complete(&instance->completion);
+		complete(&instance->flush_completion);
+		complete_all(&to_iris_inst_hfi_gen1(instance)->initial_src_change);
+	}
 	mutex_unlock(&core->lock);
 
 	schedule_delayed_work(&core->sys_error_handler, msecs_to_jiffies(10));
@@ -263,6 +371,40 @@ iris_hfi_gen1_event_session_error(struct iris_inst *inst, struct hfi_msg_event_n
 	}
 }
 
+static void iris_hfi_gen1_release_buffer_ref(struct iris_inst *inst,
+					    const struct hfi_msg_event_notify_pkt *pkt)
+{
+	const struct hfi_msg_event_release_buffer_ref_pkt *ref =
+		(const void *)pkt->ext_event_data;
+	struct iris_inst_hfi_gen1 *hfi = to_iris_inst_hfi_gen1(inst);
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct iris_buffer *buf;
+	struct vb2_buffer *vb;
+
+	if (pkt->shdr.hdr.size < sizeof(*pkt) + sizeof(*ref))
+		return;
+
+	vb = vb2_get_buffer(q, ref->output_tag);
+	if (!vb)
+		return;
+
+	buf = to_iris_buffer(to_vb2_v4l2_buffer(vb));
+	if (!(buf->attr & BUF_ATTR_READ_ONLY) ||
+	    lower_32_bits(buf->device_addr) != ref->packet_buffer)
+		return;
+
+	buf->attr &= ~BUF_ATTR_READ_ONLY;
+	if (!(buf->attr & BUF_ATTR_DEFERRED) || hfi->output_stopping ||
+	    inst->flush_responses_pending || inst->state != IRIS_INST_STREAMING ||
+	    iris_drc_pending(inst))
+		return;
+
+	if (iris_queue_buffer(inst, buf)) {
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+		iris_vb2_queue_error(inst);
+	}
+}
+
 static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_event_notify_pkt *pkt = packet;
@@ -274,6 +416,10 @@ static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *pac
 	case HFI_EVENT_SESSION_SEQUENCE_CHANGED:
 		iris_hfi_gen1_event_seq_changed(inst, pkt);
 		break;
+	case HFI_EVENT_RELEASE_BUFFER_REFERENCE:
+		if (!inst->closing && inst->m2m_ctx && to_iris_inst_hfi_gen1(inst)->primary_output)
+			iris_hfi_gen1_release_buffer_ref(inst, pkt);
+		break;
 	default:
 		break;
 	}
@@ -283,9 +429,14 @@ static void iris_hfi_gen1_sys_init_done(struct iris_core *core, void *packet)
 {
 	struct hfi_msg_sys_init_done_pkt *pkt = packet;
 
-	if (pkt->error_type != HFI_ERR_NONE) {
+	int ret = 0;
+
+	if (pkt->error_type == HFI_ERR_NONE && core->iris_firmware_data->hfi_4xx)
+		ret = iris_hfi_gen1_parse_caps(core, pkt);
+	if (pkt->error_type != HFI_ERR_NONE || ret) {
+		dev_err(core->dev, "invalid system initialization response: %#x, %d\n",
+			pkt->error_type, ret);
 		core->state = IRIS_CORE_ERROR;
-		return;
 	}
 
 	complete(&core->core_init_done);
@@ -343,6 +494,7 @@ static void iris_hfi_gen1_sys_property_info(struct iris_core *core, void *packet
 static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_session_empty_buffer_done_pkt *pkt = packet;
+	struct iris_inst_hfi_gen1 *inst_hfi = to_iris_inst_hfi_gen1(inst);
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct v4l2_m2m_buffer *m2m_buffer, *n;
 	struct iris_buffer *buf = NULL;
@@ -350,6 +502,16 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 
 	/* EOS buffer sent via drain won't be in v4l2 buffer list */
 	if (pkt->packet_buffer == 0xdeadb000)
+		return;
+
+	if (inst_hfi->merged_input_active &&
+	    pkt->input_tag == inst_hfi->merged_input_tag) {
+		iris_hfi_gen1_free_merged_input(inst);
+		if (pkt->input_tag == U32_MAX)
+			return;
+	}
+
+	if (inst->closing || !m2m_ctx)
 		return;
 
 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, m2m_buffer, n) {
@@ -385,6 +547,37 @@ error:
 	dev_err(inst->core->dev, "error in etb done\n");
 }
 
+static int iris_hfi_gen1_requeue_output_buffer(struct iris_inst *inst,
+					       struct iris_buffer *buf)
+{
+	struct iris_inst_hfi_gen1 *inst_hfi_gen1 = to_iris_inst_hfi_gen1(inst);
+	u64 timestamp = buf->timestamp;
+	int ret;
+
+	buf->data_size = 0;
+	buf->timestamp = 0;
+	buf->flags = 0;
+	buf->attr &= ~BUF_ATTR_DEQUEUED;
+	buf->attr |= BUF_ATTR_DEFERRED;
+
+	/* Leave flushed or stopping buffers for streamoff cleanup or next streamon. */
+	if (inst_hfi_gen1->output_stopping ||
+	    inst->flush_responses_pending ||
+	    (inst->state != IRIS_INST_STREAMING &&
+	     inst->state != IRIS_INST_OUTPUT_STREAMING))
+		return 0;
+
+	ret = iris_queue_buffer(inst, buf);
+	if (ret) {
+		buf->attr &= ~BUF_ATTR_DEFERRED;
+		buf->attr |= BUF_ATTR_DEQUEUED;
+		buf->flags = V4L2_BUF_FLAG_ERROR;
+		buf->timestamp = timestamp;
+	}
+
+	return ret;
+}
+
 static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_session_fbd_uncompressed_plane0_pkt *uncom_pkt = packet;
@@ -392,6 +585,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct v4l2_m2m_buffer *m2m_buffer, *n;
 	struct hfi_session_flush_pkt flush_pkt;
+	bool primary_output = to_iris_inst_hfi_gen1(inst)->primary_output;
 	u32 timestamp_hi;
 	u32 timestamp_lo;
 	struct iris_core *core = inst->core;
@@ -405,6 +599,12 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	u64 timestamp_us = 0;
 	bool found = false;
 	u32 flags = 0;
+
+	if (inst->closing || !m2m_ctx)
+		return;
+
+	if (inst->domain == DECODER && uncom_pkt->shdr.hdr.size < sizeof(*uncom_pkt))
+		goto error;
 
 	if (inst->domain == DECODER) {
 		timestamp_hi = uncom_pkt->time_stamp_hi;
@@ -437,8 +637,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 		iris_inst_sub_state_change_drain_last(inst);
 	}
 
-	if (iris_split_mode_enabled(inst) && inst->domain == DECODER &&
-	    uncom_pkt->stream_id == 0) {
+	if (inst->domain == DECODER && !primary_output && uncom_pkt->stream_id == 0) {
 		buffers = &inst->buffers[BUF_DPB];
 		if (!buffers)
 			goto error;
@@ -462,14 +661,18 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 			if (!(buf->attr & BUF_ATTR_QUEUED))
 				continue;
 
-			found = (buf->index == output_tag &&
-				 buf->data_offset == offset);
+			found = buf->index == output_tag && buf->data_offset == offset &&
+				(!primary_output ||
+				 lower_32_bits(buf->device_addr) == uncom_pkt->packet_buffer);
 
 			if (found)
 				break;
 		}
 	}
 	if (!found)
+		goto error;
+
+	if (offset > buf->buffer_size || filled_len > buf->buffer_size - offset)
 		goto error;
 
 	buf->data_offset = offset;
@@ -479,7 +682,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 		timestamp_us = timestamp_hi;
 		timestamp_us = (timestamp_us << 32) | timestamp_lo;
 	} else {
-		if (inst->domain == DECODER && uncom_pkt->stream_id == 1 &&
+		if (inst->domain == DECODER && uncom_pkt->stream_id == !primary_output &&
 		    !inst->last_buffer_dequeued) {
 			if (iris_drc_pending(inst) || iris_drain_pending(inst)) {
 				flags |= V4L2_BUF_FLAG_LAST;
@@ -491,8 +694,14 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 				inst->last_buffer_dequeued = true;
 			}
 		}
+		if (!(flags & V4L2_BUF_FLAG_LAST) &&
+		    (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT) &&
+		    !(hfi_flags & HFI_BUFFERFLAG_TIMESTAMPINVALID)) {
+			timestamp_us = timestamp_hi;
+			timestamp_us = (timestamp_us << 32) | timestamp_lo;
+		}
 	}
-	buf->timestamp = timestamp_us;
+	buf->timestamp = timestamp_us * NSEC_PER_USEC;
 
 	switch (pic_type) {
 	case HFI_GEN1_PICTURE_IDR:
@@ -514,14 +723,26 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 
 	buf->attr &= ~BUF_ATTR_QUEUED;
 	buf->attr |= BUF_ATTR_DEQUEUED;
-	buf->attr |= BUF_ATTR_BUFFER_DONE;
 
 	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
 		flags |= V4L2_BUF_FLAG_ERROR;
 
-	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME)
-		flags |= V4L2_BUF_FLAG_ERROR;
+	if (primary_output && hfi_flags & HFI_BUFFERFLAG_READONLY)
+		buf->attr |= BUF_ATTR_READ_ONLY;
 
+	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) {
+		if (inst->domain == DECODER && buf->type == BUF_OUTPUT &&
+		    !(flags & (V4L2_BUF_FLAG_ERROR | V4L2_BUF_FLAG_LAST)) &&
+		    inst->state != IRIS_INST_ERROR) {
+			/* Non-display pictures (e.g. VP9 invisible alt-ref) are not errors. */
+			if (!iris_hfi_gen1_requeue_output_buffer(inst, buf))
+				return;
+		} else if (!(flags & V4L2_BUF_FLAG_LAST)) {
+			flags |= V4L2_BUF_FLAG_ERROR;
+		}
+	}
+
+	buf->attr |= BUF_ATTR_BUFFER_DONE;
 	buf->flags |= flags;
 
 	iris_vb2_buffer_done(inst, buf);
@@ -530,6 +751,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 
 error:
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
+	iris_vb2_queue_error(inst);
 	dev_err(core->dev, "error in ftb done\n");
 }
 
@@ -584,6 +806,45 @@ static void iris_hfi_gen1_session_buffer_requirements(struct iris_inst *inst,
 	}
 }
 
+static void iris_hfi_gen1_hfi4xx_buffer_requirements(struct iris_inst *inst,
+						     struct hfi_msg_session_property_info_pkt *pkt)
+{
+	struct iris_inst_hfi_gen1 *inst_hfi = to_iris_inst_hfi_gen1(inst);
+	struct hfi_buffer_requirements *req = (void *)pkt->data;
+	u32 remaining = pkt->shdr.hdr.size - sizeof(*pkt);
+	u32 alignment, rounded_size;
+
+	if (!remaining || remaining % sizeof(*req))
+		goto error;
+
+	/* Firmware can omit already registered persistent buffers. */
+	while (remaining) {
+		if (req->type < ARRAY_SIZE(inst_hfi->buffer_requirements)) {
+			alignment = max_t(u32, req->alignment, SZ_4K);
+			if (!is_power_of_2(alignment) ||
+			    check_add_overflow(req->size, alignment - 1, &rounded_size))
+				goto error;
+
+			inst_hfi->buffer_requirements[req->type] = *req;
+			inst_hfi->buffer_requirements[req->type].size =
+				rounded_size & ~(alignment - 1);
+			dev_dbg(inst->core->dev,
+				"buffer requirements: type=%u size=%u fw=%u host=%u actual=%u align=%u\n",
+				req->type, req->size, req->hold_count, req->count_min,
+				req->count_actual, req->alignment);
+		}
+		remaining -= sizeof(*req);
+		req++;
+	}
+
+	return;
+
+error:
+	dev_err(inst->core->dev, "invalid buffer requirements response\n");
+	iris_inst_change_state(inst, IRIS_INST_ERROR);
+	iris_vb2_queue_error(inst);
+}
+
 static void iris_hfi_gen1_session_property_info(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_session_property_info_pkt *pkt = packet;
@@ -596,8 +857,11 @@ static void iris_hfi_gen1_session_property_info(struct iris_inst *inst, void *pa
 
 	switch (pkt->property) {
 	case HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS:
-		iris_hfi_gen1_session_buffer_requirements(inst, pkt->data,
-							  pkt->shdr.hdr.size - sizeof(*pkt));
+		if (inst->core->iris_firmware_data->hfi_4xx)
+			iris_hfi_gen1_hfi4xx_buffer_requirements(inst, pkt);
+		else
+			iris_hfi_gen1_session_buffer_requirements(inst, pkt->data,
+								  pkt->shdr.hdr.size - sizeof(*pkt));
 		break;
 	default:
 		dev_warn(inst->core->dev, "unknown property id: %x\n", pkt->property);
@@ -613,6 +877,10 @@ struct iris_hfi_gen1_response_pkt_info {
 };
 
 static const struct iris_hfi_gen1_response_pkt_info pkt_infos[] = {
+	{
+	 .pkt = HFI_MSG_SESSION_PROPERTY_INFO,
+	 .pkt_sz = sizeof(struct hfi_msg_session_property_info_pkt),
+	},
 	{
 	 .pkt = HFI_MSG_EVENT_NOTIFY,
 	 .pkt_sz = sizeof(struct hfi_msg_event_notify_pkt),
@@ -665,10 +933,6 @@ static const struct iris_hfi_gen1_response_pkt_info pkt_infos[] = {
 	 .pkt = HFI_MSG_SESSION_RELEASE_BUFFERS,
 	 .pkt_sz = sizeof(struct hfi_msg_session_release_buffers_done_pkt),
 	},
-	{
-	 .pkt = HFI_MSG_SESSION_PROPERTY_INFO,
-	 .pkt_sz = sizeof(struct hfi_msg_session_property_info_pkt),
-	},
 };
 
 static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response)
@@ -709,6 +973,8 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 		if (inst) {
 			mutex_lock(&inst->lock);
 			iris_hfi_gen1_session_event_notify(inst, hdr);
+			if (inst->state == IRIS_INST_ERROR)
+				complete_all(&to_iris_inst_hfi_gen1(inst)->initial_src_change);
 			mutex_unlock(&inst->lock);
 			iris_inst_put(inst);
 		} else {
@@ -727,18 +993,22 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 		}
 
 		mutex_lock(&inst->lock);
-		if (hdr->pkt_type == HFI_MSG_SESSION_EMPTY_BUFFER) {
+		if (hdr->pkt_type == HFI_MSG_SESSION_PROPERTY_INFO) {
+			iris_hfi_gen1_session_property_info(inst, hdr);
+		} else if (hdr->pkt_type == HFI_MSG_SESSION_EMPTY_BUFFER) {
 			iris_hfi_gen1_session_etb_done(inst, hdr);
 		} else if (hdr->pkt_type == HFI_MSG_SESSION_FILL_BUFFER) {
 			iris_hfi_gen1_session_ftb_done(inst, hdr);
-		} else if (hdr->pkt_type == HFI_MSG_SESSION_PROPERTY_INFO) {
-			iris_hfi_gen1_session_property_info(inst, hdr);
 		} else {
 			struct hfi_msg_session_hdr_pkt *shdr;
 
 			shdr = (struct hfi_msg_session_hdr_pkt *)hdr;
-			if (shdr->error_type != HFI_ERR_NONE)
+			if (shdr->error_type != HFI_ERR_NONE) {
+				dev_err(dev, "session command %#x failed: %#x\n",
+					hdr->pkt_type, shdr->error_type);
 				iris_inst_change_state(inst, IRIS_INST_ERROR);
+				iris_vb2_queue_error(inst);
+			}
 
 			if (pkt_info->pkt == HFI_MSG_SESSION_FLUSH) {
 				if (!(--inst->flush_responses_pending))
@@ -747,6 +1017,8 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 				complete(&inst->completion);
 			}
 		}
+		if (inst->state == IRIS_INST_ERROR)
+			complete_all(&to_iris_inst_hfi_gen1(inst)->initial_src_change);
 		mutex_unlock(&inst->lock);
 		iris_inst_put(inst);
 
@@ -764,14 +1036,40 @@ static void iris_hfi_gen1_flush_debug_queue(struct iris_core *core, u8 *packet)
 		if (pkt->hdr.pkt_type != HFI_MSG_SYS_COV) {
 			struct hfi_msg_sys_debug_pkt *pkt =
 				(struct hfi_msg_sys_debug_pkt *)packet;
+			const u8 *message = pkt->msg_data;
+			u32 length = pkt->msg_size;
 
-			dev_dbg(core->dev, "%s", pkt->msg_data);
+			if (pkt->hdr.size < sizeof(*pkt) ||
+			    pkt->msg_size > pkt->hdr.size - sizeof(*pkt) + 1)
+				continue;
+			length = min_t(u32, length,
+				       round_down(pkt->hdr.size, sizeof(u32)) - sizeof(*pkt));
+
+			if (length && message[0] == '\n') {
+				message++;
+				length--;
+			}
+
+			if (pkt->msg_type & (BIT(3) | BIT(4)))
+				dev_err(core->dev, "firmware: %.*s", length, message);
+			else
+				dev_dbg(core->dev, "firmware: %.*s", length, message);
 		}
 	}
 }
 
 void iris_hfi_gen1_response_handler(struct iris_core *core)
 {
+	if (iris_vpu_watchdog(core, core->intr_status)) {
+		struct hfi_msg_event_notify_pkt pkt = {
+			.event_id = HFI_EVENT_SYS_ERROR,
+		};
+
+		dev_err(core->dev, "cpu watchdog error received\n");
+		iris_hfi_gen1_sys_event_notify(core, &pkt);
+		return;
+	}
+
 	memset(core->response_packet, 0, sizeof(struct hfi_pkt_hdr));
 	while (!iris_hfi_queue_msg_read(core, core->response_packet)) {
 		iris_hfi_gen1_handle_response(core, core->response_packet);
