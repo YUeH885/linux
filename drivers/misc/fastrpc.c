@@ -229,11 +229,11 @@ struct fastrpc_iova_alias {
 };
 
 struct fastrpc_buf {
-	struct fastrpc_user *fl;
 	struct dma_buf *dmabuf;
 	struct device *dev;
 	void *virt;
-	dma_addr_t dma_addr;
+	dma_addr_t dma_handle;
+	dma_addr_t dma_addr; /* DSP address, including the session SID if present */
 	struct fastrpc_iova_alias alias;
 	u64 size;
 	/* Lock for dma buf attachments */
@@ -325,6 +325,7 @@ struct fastrpc_channel_ctx {
 	struct rpmsg_device *rpdev;
 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
 	spinlock_t lock;
+	struct rw_semaphore rpdev_sem;
 	struct idr ctx_idr;
 	struct list_head users;
 	struct kref refcount;
@@ -376,14 +377,6 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
-
-/* Extract SMMU PA from consolidated IOVA */
-static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
-{
-	if (!cctx->soc_data->sid_pos)
-		return iova;
-	return iova & GENMASK_ULL(cctx->soc_data->sid_pos - 1, 0);
-}
 
 /*
  * Prepare the consolidated iova to send to DSP by prepending the SID
@@ -550,13 +543,14 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 		return;
 
 	fastrpc_unmap_iova_alias(buf->dev, &buf->alias);
-	dma_free_coherent(buf->dev, buf->size, buf->virt,
-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
+	dma_free_coherent(buf->dev, buf->size, buf->virt, buf->dma_handle);
+	put_device(buf->dev);
+	mutex_destroy(&buf->lock);
 	kfree(buf);
 }
 
-static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
-			     u64 size, struct fastrpc_buf **obuf)
+static int __fastrpc_buf_alloc(struct device *dev, u64 size,
+			       struct fastrpc_buf **obuf)
 {
 	struct fastrpc_buf *buf;
 
@@ -568,14 +562,9 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	INIT_LIST_HEAD(&buf->node);
 	mutex_init(&buf->lock);
 
-	buf->fl = fl;
-	buf->virt = NULL;
-	buf->dma_addr = 0;
 	buf->size = size;
-	buf->dev = dev;
-	buf->raddr = 0;
 
-	buf->virt = dma_alloc_coherent(dev, buf->size, &buf->dma_addr,
+	buf->virt = dma_alloc_coherent(dev, size, &buf->dma_handle,
 				       GFP_KERNEL);
 	if (!buf->virt) {
 		mutex_destroy(&buf->lock);
@@ -583,6 +572,9 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 		return -ENOMEM;
 	}
 
+	/* An exported dma-buf can outlive its FastRPC session. */
+	buf->dev = get_device(dev);
+	buf->dma_addr = buf->dma_handle;
 	*obuf = buf;
 
 	return 0;
@@ -594,13 +586,13 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	int ret;
 	struct fastrpc_buf *buf;
 
-	ret = __fastrpc_buf_alloc(fl, dev, size, obuf);
+	ret = __fastrpc_buf_alloc(dev, size, obuf);
 	if (ret)
 		return ret;
 
 	buf = *obuf;
 
-	ret = fastrpc_map_iova_alias(fl, dev, buf->dma_addr, size, &buf->alias);
+	ret = fastrpc_map_iova_alias(fl, dev, buf->dma_handle, size, &buf->alias);
 	if (ret) {
 		fastrpc_buf_free(buf);
 		*obuf = NULL;
@@ -616,9 +608,21 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 static int fastrpc_remote_heap_alloc(struct fastrpc_user *fl, struct device *dev,
 				     u64 size, struct fastrpc_buf **obuf)
 {
-	struct device *rdev = &fl->cctx->rpdev->dev;
+	struct device *rdev;
+	int ret;
 
-	return  __fastrpc_buf_alloc(fl, rdev, size, obuf);
+	down_read(&fl->cctx->rpdev_sem);
+	if (!fl->cctx->rpdev) {
+		up_read(&fl->cctx->rpdev_sem);
+		return -EPIPE;
+	}
+	rdev = get_device(&fl->cctx->rpdev->dev);
+	up_read(&fl->cctx->rpdev_sem);
+
+	ret = __fastrpc_buf_alloc(rdev, size, obuf);
+	put_device(rdev);
+
+	return ret;
 }
 
 static void fastrpc_channel_ctx_free(struct kref *ref)
@@ -961,8 +965,7 @@ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
 		return -ENOMEM;
 
 	ret = dma_get_sgtable(buffer->dev, &a->sgt, buffer->virt,
-			      fastrpc_ipa_to_dma_addr(buffer->fl->cctx, buffer->dma_addr),
-			      buffer->size);
+			      buffer->dma_handle, buffer->size);
 	if (ret < 0) {
 		dev_err(buffer->dev, "failed to get scatterlist from DMA API\n");
 		kfree(a);
@@ -1011,7 +1014,7 @@ static int fastrpc_mmap(struct dma_buf *dmabuf,
 	dma_resv_assert_held(dmabuf->resv);
 
 	return dma_mmap_coherent(buf->dev, vma, buf->virt,
-				 fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr), size);
+				 buf->dma_handle, size);
 }
 
 static const struct dma_buf_ops fastrpc_dma_buf_ops = {
@@ -1464,7 +1467,12 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
 	fastrpc_context_get(ctx);
 
-	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+	down_read(&cctx->rpdev_sem);
+	if (cctx->rpdev)
+		ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+	else
+		ret = -EPIPE;
+	up_read(&cctx->rpdev_sem);
 
 	if (ret)
 		fastrpc_context_put(ctx);
@@ -1853,7 +1861,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE, 4, 0);
 	if (init.attrs)
-		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, 4, 0);
+		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, 6, 0);
 
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
 				      sc, args);
@@ -1989,7 +1997,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 
 	fl->sctx = fastrpc_session_alloc(fl);
 	if (!fl->sctx) {
-		dev_err_ratelimited(&cctx->rpdev->dev, "No session available\n");
+		dev_err_ratelimited(fdevice->miscdev.this_device, "No session available\n");
 		mutex_destroy(&fl->mutex);
 		kfree(fl);
 		fastrpc_channel_ctx_put(cctx);
@@ -2138,12 +2146,12 @@ static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
 
 	err = fastrpc_get_info_from_dsp(fl, dsp_attributes, FASTRPC_MAX_DSP_ATTRIBUTES);
 	if (err == DSP_UNSUPPORTED_API) {
-		dev_info(&cctx->rpdev->dev,
+		dev_info(fl->sctx->dev,
 			 "Warning: DSP capabilities not supported\n");
 		kfree(dsp_attributes);
 		return -EOPNOTSUPP;
 	} else if (err) {
-		dev_dbg(&cctx->rpdev->dev, "Error: dsp information is incorrect err: %d\n", err);
+		dev_dbg(fl->sctx->dev, "Error: dsp information is incorrect err: %d\n", err);
 		kfree(dsp_attributes);
 		return err;
 	}
@@ -2198,7 +2206,7 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	cap.capability = 0;
 
 	if (cap.attribute_id >= FASTRPC_MAX_DSP_ATTRIBUTES) {
-		dev_err(&fl->cctx->rpdev->dev, "Error: invalid attribute: %d, err: %d\n",
+		dev_err(fl->sctx->dev, "Error: invalid attribute: %d, err: %d\n",
 			cap.attribute_id, err);
 		return -EOVERFLOW;
 	}
@@ -2331,7 +2339,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
 				      &args[0]);
 	if (err) {
-		dev_err(dev, "mmap error (len 0x%08llx)\n", buf->size);
+		dev_err(dev, "mmap error %d (len 0x%08llx)\n", err, buf->size);
 		fastrpc_buf_free(buf);
 		return err;
 	}
@@ -2858,6 +2866,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
 	spin_lock_init(&data->lock);
+	init_rwsem(&data->rpdev_sem);
 	idr_init(&data->ctx_idr);
 	data->domain_id = domain_id;
 	data->rpdev = rpdev;
@@ -2908,8 +2917,10 @@ err_depopulate:
 	 * can hold a cctx reference. Drop only our reference instead of
 	 * freeing the context directly.
 	 */
-	spin_lock_irqsave(&data->lock, flags);
+	down_write(&data->rpdev_sem);
 	data->rpdev = NULL;
+	up_write(&data->rpdev_sem);
+	spin_lock_irqsave(&data->lock, flags);
 	list_for_each_entry(user, &data->users, user)
 		fastrpc_notify_users(user);
 	spin_unlock_irqrestore(&data->lock, flags);
@@ -2936,8 +2947,10 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
 
 	/* No invocations past this point */
-	spin_lock_irqsave(&cctx->lock, flags);
+	down_write(&cctx->rpdev_sem);
 	cctx->rpdev = NULL;
+	up_write(&cctx->rpdev_sem);
+	spin_lock_irqsave(&cctx->lock, flags);
 	list_for_each_entry(user, &cctx->users, user)
 		fastrpc_notify_users(user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
