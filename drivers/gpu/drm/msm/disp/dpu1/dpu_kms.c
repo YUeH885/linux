@@ -429,12 +429,27 @@ static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
 
 static int dpu_kms_enable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
 {
-	return dpu_crtc_vblank(crtc, true);
+	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = dpu_crtc_vblank(crtc, true);
+	pm_runtime_put_sync(&dpu_kms->pdev->dev);
+	return ret;
 }
 
 static void dpu_kms_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
 {
+	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+
+	if (pm_runtime_resume_and_get(&dpu_kms->pdev->dev) < 0)
+		return;
+
 	dpu_crtc_vblank(crtc, false);
+	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
 
 static void dpu_kms_enable_commit(struct msm_kms *kms)
@@ -1438,6 +1453,16 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 
+	/*
+	 * Quiesce the DPU IRQ before disabling DPU clocks so a late or
+	 * spurious interrupt cannot read unclocked DPU registers even when
+	 * the parent MDSS stays awake.
+	 */
+	if (dpu_kms->base.irq_requested && !dpu_kms->irq_disabled) {
+		disable_irq(dpu_kms->base.irq);
+		dpu_kms->irq_disabled = true;
+	}
+
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
 	for (i = 0; i < dpu_kms->num_paths; i++)
@@ -1467,6 +1492,11 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 
 	drm_for_each_encoder(encoder, ddev)
 		dpu_encoder_virt_runtime_resume(encoder);
+
+	if (dpu_kms->irq_disabled) {
+		dpu_kms->irq_disabled = false;
+		enable_irq(dpu_kms->base.irq);
+	}
 
 	return rc;
 }
