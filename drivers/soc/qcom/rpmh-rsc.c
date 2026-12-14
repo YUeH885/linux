@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -147,14 +148,6 @@ enum {
  *  +---------------------------------------------------+
  */
 
-#define USECS_TO_CYCLES(time_usecs)			\
-	xloops_to_cycles((time_usecs) * 0x10C7UL)
-
-static inline unsigned long xloops_to_cycles(u64 xloops)
-{
-	return (xloops * loops_per_jiffy * HZ) >> 32;
-}
-
 static u32 rpmh_rsc_reg_offset_ver_2_7[] = {
 	[RSC_DRV_TCS_OFFSET]		= 672,
 	[RSC_DRV_CMD_OFFSET]		= 20,
@@ -260,17 +253,34 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
  * function is called, since otherwise the device may immediately become
  * used again even before this function exits.
  */
+static bool tcs_is_hw_idle(struct rsc_drv *drv, int tcs_id)
+{
+	return read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id) != 0;
+}
+
+static bool tcs_group_is_hw_idle(struct rsc_drv *drv, int type)
+{
+	const struct tcs_group *tcs = &drv->tcs[type];
+	int m;
+
+	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
+		if (!tcs_is_hw_idle(drv, m))
+			return false;
+	}
+
+	return true;
+}
+
 static void tcs_invalidate(struct rsc_drv *drv, int type)
 {
 	int m;
 	struct tcs_group *tcs = &drv->tcs[type];
 
-	/* Caller ensures nobody else is running so no lock */
-	if (bitmap_empty(tcs->slots, MAX_TCS_SLOTS))
-		return;
-
-	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++)
+	/* Caller ensures nobody else is running and hardware TCSes are idle. */
+	for (m = tcs->offset; m < tcs->offset + tcs->num_tcs; m++) {
 		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], m, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], m, 0);
+	}
 
 	bitmap_zero(tcs->slots, MAX_TCS_SLOTS);
 }
@@ -282,11 +292,18 @@ static void tcs_invalidate(struct rsc_drv *drv, int type)
  * The caller must ensure that no other RPMH actions are happening when this
  * function is called, since otherwise the device may immediately become
  * used again even before this function exits.
+ *
+ * Return: 0 on success, or -EBUSY if any sleep/wake TCS is still busy in HW.
  */
-void rpmh_rsc_invalidate(struct rsc_drv *drv)
+int rpmh_rsc_invalidate(struct rsc_drv *drv)
 {
+	if (!tcs_group_is_hw_idle(drv, SLEEP_TCS) ||
+	    !tcs_group_is_hw_idle(drv, WAKE_TCS))
+		return -EBUSY;
+
 	tcs_invalidate(drv, SLEEP_TCS);
 	tcs_invalidate(drv, WAKE_TCS);
+	return 0;
 }
 
 /**
@@ -448,12 +465,25 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
-	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
+	for_each_set_bit(i, &irq_status, drv->num_tcs) {
+		int j;
+
 		req = get_req_from_tcs(drv, i);
 		if (WARN_ON(!req))
 			goto skip;
 
 		trace_rpmh_tx_done(drv, i, req);
+
+		for (j = 0; j < req->num_cmds; j++) {
+			u32 sts = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], i, j);
+			bool expect_compl = req->wait_for_compl || req->cmds[j].wait;
+
+			if (!(sts & CMD_STATUS_ISSUED) ||
+			    (expect_compl && !(sts & CMD_STATUS_COMPL)))
+				dev_err_ratelimited(drv->dev,
+						    "TCS %d cmd %d addr %#x incomplete (status=%#x)\n",
+						    i, j, req->cmds[j].addr, sts);
+		}
 
 		if (req->is_read) {
 			reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
@@ -467,7 +497,10 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 skip:
 		/* Reclaim the TCS */
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
-		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], i, 0);
+		writel(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+		/* Ensure MMIO clears land before marking the TCS idle. */
+		readl(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 		spin_lock(&drv->lock);
 		clear_bit(i, drv->tcs_in_use);
 		/*
@@ -502,6 +535,7 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 	u32 msgid;
 	u32 cmd_msgid;
 	u32 cmd_enable = 0;
+	u32 cmd_complete;
 	struct tcs_cmd *cmd;
 	int i, j;
 
@@ -517,9 +551,14 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 	if (!msg->is_read)
 		cmd_msgid |= CMD_MSGID_WRITE;
 
+	cmd_complete = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL],
+				    tcs_id);
+
 	for (i = 0, j = cmd_id; i < msg->num_cmds; i++, j++) {
 		cmd = &msg->cmds[i];
 		cmd_enable |= BIT(j);
+		if (cmd->wait)
+			cmd_complete |= BIT(j);
 		msgid = cmd_msgid;
 		/*
 		 * Additionally, if the cmd->wait is set, make the command
@@ -534,8 +573,11 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 		trace_rpmh_send_msg(drv, tcs_id, msg->state, j, msgid, cmd);
 	}
 
+	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], tcs_id,
+		      cmd_complete);
 	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
+	read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 }
 
 /**
@@ -561,18 +603,24 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
 				  const struct tcs_request *msg)
 {
-	unsigned long curr_enabled;
-	u32 addr;
 	int j, k;
 	int i = tcs->offset;
 
+	/*
+	 * Inspect tcs->req[] (recorded under drv->lock before releasing it for
+	 * __tcs_buffer_write()) rather than HW registers so two callers cannot
+	 * race into concurrent AMCs targeting the same RPMh address.
+	 */
 	for_each_set_bit_from(i, drv->tcs_in_use, tcs->offset + tcs->num_tcs) {
-		curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
+		const struct tcs_request *inflight = tcs->req[i - tcs->offset];
 
-		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
-			addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
+		if (WARN_ON(!inflight))
+			return -EBUSY;
+
+		for (j = 0; j < inflight->num_cmds; j++) {
 			for (k = 0; k < msg->num_cmds; k++) {
-				if (cmd_db_match_resource_addr(msg->cmds[k].addr, addr))
+				if (cmd_db_match_resource_addr(msg->cmds[k].addr,
+							       inflight->cmds[j].addr))
 					return -EBUSY;
 			}
 		}
@@ -803,8 +851,12 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
 
 	max = tcs->offset + tcs->num_tcs;
 	set = find_next_bit(drv->tcs_in_use, max, tcs->offset);
+	if (set < max)
+		return true;
 
-	return set < max;
+	return !tcs_group_is_hw_idle(drv, ACTIVE_TCS) ||
+	       !tcs_group_is_hw_idle(drv, WAKE_TCS) ||
+	       !tcs_group_is_hw_idle(drv, SLEEP_TCS);
 }
 
 /**
@@ -814,14 +866,14 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
  * Writes maximum wakeup cycles when called from suspend.
  * Writes earliest hrtimer wakeup when called from idle.
  */
-void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
+int rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 {
 	ktime_t now, wakeup;
-	u64 wakeup_us, wakeup_cycles = ~0;
+	u64 wakeup_us, wakeup_cycles = ~0ULL;
 	u32 lo, hi;
 
 	if (!drv->tcs[CONTROL_TCS].num_tcs || !drv->genpd_nb.notifier_call)
-		return;
+		return 0;
 
 	/* Set highest time when system (timekeeping) is suspended */
 	if (system_state == SYSTEM_SUSPEND)
@@ -829,15 +881,26 @@ void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 
 	/* Find the earliest hrtimer wakeup from online cpus */
 	wakeup = dev_pm_genpd_get_next_hrtimer(drv->dev);
+	if (wakeup >= ktime_set(KTIME_SEC_MAX, 0))
+		goto exit;
 
 	/* Find the relative wakeup in kernel time scale */
 	now = ktime_get();
+	if (!ktime_after(wakeup, now)) {
+		/*
+		 * An hrtimer is already due; abort cluster power-off instead of
+		 * underflowing wakeup_us into a far-future PDC wakeup timer.
+		 */
+		return -EBUSY;
+	}
 	wakeup = ktime_sub(wakeup, now);
 	wakeup_us = ktime_to_us(wakeup);
 
-	/* Convert the wakeup to arch timer scale */
-	wakeup_cycles = USECS_TO_CYCLES(wakeup_us);
+	/* Convert the wakeup to arch timer scale without 64-bit multiply overflow */
+	wakeup_cycles = mul_u64_u32_div(wakeup_us, arch_timer_get_rate(), USEC_PER_SEC);
 	wakeup_cycles += arch_timer_read_counter();
+	if ((wakeup_cycles >> RSC_DRV_CTL_TCS_DATA_SIZE) > RSC_DRV_CTL_TCS_DATA_HI_MASK)
+		wakeup_cycles = ~0ULL;
 
 exit:
 	lo = wakeup_cycles & RSC_DRV_CTL_TCS_DATA_LO_MASK;
@@ -846,7 +909,9 @@ exit:
 	hi |= RSC_DRV_CTL_TCS_DATA_HI_VALID;
 
 	writel_relaxed(lo, drv->base + RSC_DRV_CTL_TCS_DATA_LO);
-	writel_relaxed(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+	writel(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+	readl(drv->base + RSC_DRV_CTL_TCS_DATA_HI);
+	return 0;
 }
 
 /**
@@ -952,13 +1017,19 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
 				unsigned long action, void *v)
 {
 	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
+	int ret = NOTIFY_OK;
 
-	/* We don't need to lock as genpd on/off are serialized */
-	if ((action == GENPD_NOTIFY_PRE_OFF) &&
-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+	if (action != GENPD_NOTIFY_PRE_OFF)
+		return NOTIFY_OK;
+
+	if (!spin_trylock(&drv->lock))
 		return NOTIFY_BAD;
 
-	return NOTIFY_OK;
+	if (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client))
+		ret = NOTIFY_BAD;
+
+	spin_unlock(&drv->lock);
+	return ret;
 }
 
 static void rpmh_rsc_pd_detach(void *data)
