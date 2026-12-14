@@ -9,6 +9,7 @@
 #include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 
 #include "ipa_version.h"
@@ -146,6 +147,9 @@ struct gsi {
 	u32 modem_channel_bitmap;	/* modem channels to allocate */
 	u32 type_enabled_bitmap;	/* GSI IRQ types enabled */
 	u32 ieob_enabled_bitmap;	/* IEOB IRQ enabled (event rings) */
+	u32 started_bitmap;		/* AP channels currently started */
+	bool irq_suspended;		/* true while clocks are about to gate */
+	spinlock_t irq_lock;		/* protects IRQ bitmaps and suspend */
 	int result;			/* Negative errno (generic commands) */
 	struct completion completion;	/* Signals GSI command completion */
 	struct mutex mutex;		/* protects commands, programming */
@@ -198,6 +202,8 @@ int gsi_channel_start(struct gsi *gsi, u32 channel_id);
  */
 int gsi_channel_stop(struct gsi *gsi, u32 channel_id);
 
+void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id);
+
 /**
  * gsi_modem_channel_flow_control() - Set channel flow control state (IPA v4.2+)
  * @gsi:	GSI pointer returned by gsi_setup()
@@ -226,6 +232,12 @@ void gsi_channel_reset(struct gsi *gsi, u32 channel_id, bool doorbell);
  * @gsi:	GSI pointer
  */
 void gsi_suspend(struct gsi *gsi);
+
+/**
+ * gsi_channels_idle() - Check whether all started channels are idle
+ * @gsi:	GSI pointer
+ */
+bool gsi_channels_idle(struct gsi *gsi);
 
 /**
  * gsi_resume() - Resume the GSI subsystem following suspend
