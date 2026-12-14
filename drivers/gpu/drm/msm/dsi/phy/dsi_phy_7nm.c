@@ -570,6 +570,10 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	rc = dsi_pll_7nm_lock_status(pll_7nm);
 	if (rc) {
 		pr_err("PLL(%d) lock failed\n", pll_7nm->phy->id);
+		writel(0, pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+		dsi_pll_disable_pll_bias(pll_7nm);
+		if (pll_7nm->slave)
+			dsi_pll_disable_pll_bias(pll_7nm->slave);
 		goto error;
 	}
 
@@ -720,10 +724,12 @@ static int dsi_7nm_pll_restore_state(struct msm_dsi_phy *phy)
 	u32 val;
 	int ret;
 
+	dsi_pll_enable_pll_bias(pll_7nm);
 	val = readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
 	val &= ~0x3;
 	val |= cached->pll_out_div;
 	writel(val, pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
+	dsi_pll_disable_pll_bias(pll_7nm);
 
 	dsi_pll_cmn_clk_cfg0_write(pll_7nm,
 				   DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_3_0(cached->bit_clk_div) |
@@ -1272,6 +1278,7 @@ static bool dsi_7nm_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
 
 static int dsi_7nm_phy_set_ulps(struct msm_dsi_phy *phy, bool enable)
 {
+	struct dsi_pll_7nm *pll = phy->pll_data;
 	void __iomem *base = phy->base;
 	const u32 lanes = GENMASK(4, 0);
 	u32 status;
@@ -1293,12 +1300,22 @@ static int dsi_7nm_phy_set_ulps(struct msm_dsi_phy *phy, bool enable)
 		dsi_phy_hw_v4_0_config_lpcdrx(phy, false);
 
 		status = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);
-		return status & lanes ? -EIO : 0;
+		if (status & lanes) {
+			writel(0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL1);
+			dsi_phy_hw_v4_0_config_lpcdrx(phy, true);
+			return -EIO;
+		}
+		return 0;
 	}
 
 	status = readl(base + REG_DSI_7nm_PHY_CMN_LANE_STATUS0);
 	if (status & lanes)
 		return -EIO;
+
+	/* Retiming must use the restored link clocks before the lanes leave ULPS. */
+	writel(0, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+	writel(1, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+	dsi_pll_cmn_clk_cfg1_update(pll, DSI_7nm_PHY_CMN_CLK_CFG1_CLK_EN_SEL, 0);
 
 	dsi_phy_hw_v4_0_config_lpcdrx(phy, true);
 	writel(lanes, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL2);
