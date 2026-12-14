@@ -80,7 +80,7 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5)
 {
 	int ret;
 
-	ret = icc_set_bw(q6v5->path, 0, UINT_MAX);
+	ret = icc_set_bw(q6v5->path, 0, q6v5->interconnect_peak_bw);
 	if (ret < 0) {
 		dev_err(q6v5->dev, "failed to set bandwidth request\n");
 		return ret;
@@ -375,6 +375,8 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	if (IS_ERR(q6v5->path))
 		return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->path),
 				     "failed to acquire interconnect path\n");
+
+	q6v5->interconnect_peak_bw = UINT_MAX;
 
 	return 0;
 }
