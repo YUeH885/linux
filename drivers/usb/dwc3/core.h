@@ -180,6 +180,7 @@
 #define DWC3_OEVTEN		0xcc0C
 #define DWC3_OSTS		0xcc10
 
+#define DWC31_LU3LFPSRXTIM(n)	(0xd010 + ((n) * 0x80))
 #define DWC3_LLUCTL(n)		(0xd024 + ((n) * 0x80))
 
 /* Bit fields */
@@ -675,6 +676,10 @@
 #define DWC3_OSTS_VBUSVLD		BIT(1)
 #define DWC3_OSTS_CONIDSTS		BIT(0)
 
+/* DWC31 U3 LFPS RX Timing Register */
+#define DWC31_LU3LFPSRXTIM_GEN2_EXIT_RSP	GENMASK(23, 16)
+#define DWC31_LU3LFPSRXTIM_GEN1_EXIT_RSP	GENMASK(7, 0)
+
 /* Force Gen1 speed on Gen2 link */
 #define DWC3_LLUCTL_FORCE_GEN1		BIT(10)
 
@@ -1067,6 +1072,7 @@ struct dwc3_glue_ops {
  * @role_sw: usb_role_switch handle
  * @role_switch_default_mode: default operation mode of controller while
  *			usb role is USB_ROLE_NONE.
+ * @role_switch_role: requested USB role, including the detached NONE state
  * @usb_psy: pointer to power supply interface.
  * @usb_psy_name: name of the USB power supply
  * @psy_nb: power supply notifier block
@@ -1136,6 +1142,8 @@ struct dwc3_glue_ops {
  * @usb2_gadget_lpm_disable: set to disable usb2 lpm for gadget
  * @needs_full_reinit: set to indicate the core may lose power and need full
  *			initialization during system pm
+ * @gadget_retained: connected gadget and its resources are retained during sleep
+ * @gadget_retention: platform supports retaining an active gadget during sleep
  * @disable_scramble_quirk: set if we enable the disable scramble quirk
  * @u2exit_lfps_quirk: set if we enable u2exit lfps quirk
  * @u2ss_inp3_quirk: set if we enable P3 OK for U2/SS Inactive quirk
@@ -1143,6 +1151,7 @@ struct dwc3_glue_ops {
  * @del_p1p2p3_quirk: set if we enable delay p1p2p3 quirk
  * @del_phy_power_chg_quirk: set if we enable delay phy power change quirk
  * @lfps_filter_quirk: set if we enable LFPS filter quirk
+ * @usb31_short_u3_exit_quirk: shorten the U3 LFPS response timers on DWC_usb31 1.70a
  * @rx_detect_poll_quirk: set if we enable rx_detect to polling lfps quirk
  * @dis_u3_susphy_quirk: set if we disable usb3 suspend phy
  * @dis_u2_susphy_quirk: set if we disable usb2 suspend phy
@@ -1267,6 +1276,7 @@ struct dwc3 {
 	enum usb_phy_interface	hsphy_mode;
 	struct usb_role_switch	*role_sw;
 	enum usb_dr_mode	role_switch_default_mode;
+	enum usb_role		role_switch_role;
 
 	struct power_supply	*usb_psy;
 	const char		*usb_psy_name;
@@ -1404,6 +1414,8 @@ struct dwc3 {
 	unsigned		usb2_lpm_disable:1;
 	unsigned		usb2_gadget_lpm_disable:1;
 	unsigned		needs_full_reinit:1;
+	unsigned		gadget_retained:1;
+	unsigned		gadget_retention:1;
 
 	unsigned		disable_scramble_quirk:1;
 	unsigned		u2exit_lfps_quirk:1;
@@ -1412,6 +1424,7 @@ struct dwc3 {
 	unsigned                del_p1p2p3_quirk:1;
 	unsigned		del_phy_power_chg_quirk:1;
 	unsigned		lfps_filter_quirk:1;
+	unsigned		usb31_short_u3_exit_quirk:1;
 	unsigned		rx_detect_poll_quirk:1;
 	unsigned		dis_u3_susphy_quirk:1;
 	unsigned		dis_u2_susphy_quirk:1;
