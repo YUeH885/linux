@@ -157,6 +157,10 @@ patternProperties:
     oneOf:
       - $ref: /schemas/power/supply/qcom,pm8916-bms-vm.yaml#
 
+  "^bcl@[0-9a-f]+$":
+    type: object
+    $ref: /schemas/thermal/qcom,pm8150b-bcl.yaml#
+
   "^charger@[0-9a-f]+$":
     type: object
     oneOf:
