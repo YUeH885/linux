@@ -8,6 +8,7 @@
 
 struct iris_core;
 
+extern const struct vpu_ops iris_vpu1_ops;
 extern const struct vpu_ops iris_vpu2_ops;
 extern const struct vpu_ops iris_vpu3_ops;
 extern const struct vpu_ops iris_vpu33_ops;
@@ -16,12 +17,18 @@ extern const struct vpu_ops iris_vpu4x_ops;
 extern const struct vpu_ops iris_vpu_ar50lt_ops;
 
 struct vpu_ops {
+	int (*boot_firmware)(struct iris_core *core);
+	void (*raise_interrupt)(struct iris_core *core);
+	void (*clear_interrupt)(struct iris_core *core);
+	int (*watchdog)(struct iris_core *core, u32 intr_status);
+	int (*prepare_pc)(struct iris_core *core);
 	void (*power_off_hw)(struct iris_core *core);
 	int (*power_on_hw)(struct iris_core *core);
 	int (*power_off_controller)(struct iris_core *core);
 	int (*power_on_controller)(struct iris_core *core);
 	void (*program_bootup_registers)(struct iris_core *core);
 	u64 (*calc_freq)(struct iris_inst *inst, size_t data_size);
+	u32 (*calc_bw)(struct iris_inst *inst, struct icc_vote_data *data);
 	int (*set_hwmode)(struct iris_core *core);
 	void (*set_preset_registers)(struct iris_core *core);
 	void (*interrupt_init)(struct iris_core *core);
@@ -49,5 +56,11 @@ u64 iris_vpu3x_vpu4x_calculate_frequency(struct iris_inst *inst, size_t data_siz
 
 void iris_vpu_set_preset_registers(struct iris_core *core);
 void iris_vpu_interrupt_init(struct iris_core *core);
+
+int iris_vpu2_boot_firmware(struct iris_core *core);
+void iris_vpu2_raise_interrupt(struct iris_core *core);
+void iris_vpu2_clear_interrupt(struct iris_core *core);
+int iris_vpu2_watchdog(struct iris_core *core, u32 intr_status);
+int iris_vpu2_prepare_pc(struct iris_core *core);
 
 #endif

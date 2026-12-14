@@ -22,7 +22,7 @@ int iris_vb2_buffer_to_driver(struct vb2_buffer *vb2, struct iris_buffer *buf)
 	buf->data_size = vb2->planes[0].bytesused - vb2->planes[0].data_offset;
 	buf->flags = vbuf->flags;
 	buf->timestamp = vb2->timestamp;
-	buf->attr = 0;
+	buf->attr &= BUF_ATTR_READ_ONLY;
 
 	return 0;
 }
@@ -112,6 +112,11 @@ int iris_process_streamon_output(struct iris_inst *inst)
 
 	/* Input internal buffer reconfiguration required in case of resolution change */
 	if (first_ipsc || drc_active) {
+		if (inst->core->iris_firmware_data->hfi_4xx) {
+			ret = iris_alloc_and_queue_persist_bufs(inst, BUF_PERSIST);
+			if (ret)
+				return ret;
+		}
 		ret = iris_alloc_and_queue_input_int_bufs(inst);
 		if (ret)
 			return ret;
@@ -187,14 +192,26 @@ static void iris_flush_deferred_buffers(struct iris_inst *inst,
 	}
 }
 
-static void iris_kill_session(struct iris_inst *inst)
+void iris_session_close(struct iris_inst *inst)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+	int ret;
 
-	if (!inst->session_id)
+	if (inst->state == IRIS_INST_DEINIT || inst->session_closed)
 		return;
 
-	hfi_ops->session_close(inst);
+	reinit_completion(&inst->completion);
+	ret = hfi_ops->session_close(inst);
+	if (ret)
+		return;
+
+	inst->session_closed = true;
+	iris_wait_for_session_response(inst, false);
+}
+
+static void iris_kill_session(struct iris_inst *inst)
+{
+	iris_session_close(inst);
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 }
 
@@ -215,6 +232,11 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 		return -EINVAL;
 	}
 
+	if (inst->session_closed) {
+		ret = -EIO;
+		goto error;
+	}
+
 	ret = hfi_ops->session_stop(inst, plane);
 	if (ret)
 		goto error;
@@ -224,12 +246,16 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 		goto error;
 
 	iris_flush_deferred_buffers(inst, buffer_type);
+	if (V4L2_TYPE_IS_OUTPUT(plane))
+		iris_reset_inst_power(inst);
 
 	return 0;
 
 error:
 	iris_kill_session(inst);
 	iris_flush_deferred_buffers(inst, buffer_type);
+	if (V4L2_TYPE_IS_OUTPUT(plane))
+		iris_reset_inst_power(inst);
 
 	return ret;
 }

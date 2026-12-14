@@ -35,6 +35,8 @@ enum domain_type {
 };
 
 struct qcom_ubwc_cfg_data;
+struct iris_cp_context;
+struct llcc_slice_desc;
 
 /**
  * struct iris_core - holds core parameters valid for all instances
@@ -51,6 +53,9 @@ struct qcom_ubwc_cfg_data;
  * @iris_vb2_ops: iris vb2 ops
  * @icc_tbl: table of iris interconnects
  * @icc_count: count of iris interconnects
+ * @llcc_slices: table of iris LLCC slice descriptors
+ * @llcc_count: count of iris LLCC slices
+ * @llcc_activated: LLCC slices are currently activated
  * @pmdomain_tbl: table of iris power domains
  * @opp_pmdomain_tbl: table of opp power domains
  * @clock_tbl: table of iris clocks
@@ -61,6 +66,7 @@ struct qcom_ubwc_cfg_data;
  * @iris_firmware_data: a pointer to the firmware (or HFI) specific data
  * @iris_firmware_desc: a pointer to the firmware-specific descriptive data
  * @ubwc_cfg: UBWC configuration for the platform
+ * @cp_context: protected non-pixel buffer allocation and mapping context
  * @state: current state of core
  * @iface_q_table_daddr: device address for interface queue table memory
  * @sfr_daddr: device address for SFR (Sub System Failure Reason) register memory
@@ -77,14 +83,17 @@ struct qcom_ubwc_cfg_data;
  * @hfi_sys_ops: iris HFI system ops
  * @core_init_done: structure of signal completion for system response
  * @intr_status: interrupt status
+ * @power_enabled: hardware resources are enabled, protected by the core lock
  * @sys_error_handler: a delayed work for handling system fatal error
  * @instances: a list_head of all instances
+ * @codec_caps: per-codec firmware limits for HFI 4XX
  * @inst_fw_caps_dec: an array of supported instance capabilities by decoder
  * @inst_fw_caps_enc: an array of supported instance capabilities by encoder
  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
  */
 
 struct iris_core {
+	struct iris_codec_caps codec_caps[IRIS_CODEC_CAP_COUNT];
 	struct device				*dev;
 	void __iomem				*reg_base;
 	int					irq;
@@ -97,6 +106,9 @@ struct iris_core {
 	const struct vb2_ops			*iris_vb2_ops;
 	struct icc_bulk_data			*icc_tbl;
 	u32					icc_count;
+	struct llcc_slice_desc			**llcc_slices;
+	u32					llcc_count;
+	bool					llcc_activated;
 	struct dev_pm_domain_list		*pmdomain_tbl;
 	struct dev_pm_domain_list		*opp_pmdomain_tbl;
 	struct clk_bulk_data			*clock_tbl;
@@ -107,6 +119,7 @@ struct iris_core {
 	const struct iris_firmware_data		*iris_firmware_data;
 	const struct iris_firmware_desc		*iris_firmware_desc;
 	const struct qcom_ubwc_cfg_data		*ubwc_cfg;
+	struct iris_cp_context			*cp_context;
 	enum iris_core_state			state;
 	dma_addr_t				iface_q_table_daddr;
 	dma_addr_t				sfr_daddr;
@@ -123,6 +136,7 @@ struct iris_core {
 	const struct iris_hfi_sys_ops		*hfi_sys_ops;
 	struct completion			core_init_done;
 	u32					intr_status;
+	bool					power_enabled;
 	struct delayed_work			sys_error_handler;
 	struct list_head			instances;
 	/* encoder and decoder have overlapping caps, so two different arrays are required */

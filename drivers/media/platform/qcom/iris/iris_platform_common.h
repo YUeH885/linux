@@ -56,6 +56,7 @@ enum pipe_type {
 
 extern const struct iris_firmware_data iris_hfi_gen1_data;
 extern const struct iris_firmware_data iris_hfi_gen1_ar50lt_data;
+extern const struct iris_firmware_data iris_hfi_sm8150_data;
 extern const struct iris_firmware_data iris_hfi_gen2_data;
 extern const struct iris_firmware_data iris_hfi_milos_data;
 extern const struct iris_firmware_data iris_hfi_gen2_ar50lt_data;
@@ -66,6 +67,7 @@ extern const struct iris_platform_data milos_data;
 extern const struct iris_platform_data qcm2290_data;
 extern const struct iris_platform_data qcs8300_data;
 extern const struct iris_platform_data sc7280_data;
+extern const struct iris_platform_data sm8150_data;
 extern const struct iris_platform_data sm8250_data;
 extern const struct iris_platform_data sm8550_data;
 extern const struct iris_platform_data sm8650_data;
@@ -86,6 +88,8 @@ enum platform_clk_type {
 	IRIS_VPP1_HW_CLK,
 	IRIS_APV_HW_CLK,
 	IRIS_THROTTLE_CLK,
+	IRIS_AXIC_CLK,
+	IRIS_CVP_HW_CLK,
 };
 
 struct platform_clk_data {
@@ -115,15 +119,29 @@ struct platform_inst_slice_caps {
 struct platform_inst_caps {
 	u32 min_frame_width;
 	u32 max_frame_width;
+	u32 frame_width_step;
 	u32 min_frame_height;
 	u32 max_frame_height;
+	u32 frame_height_step;
 	u32 max_mbpf;
+	u32 max_mbps;
+	u32 max_b_frames;
 	u32 mb_cycles_vsp;
 	u32 mb_cycles_vpp;
 	u32 mb_cycles_fw;
 	u32 mb_cycles_fw_vpp;
 	u32 max_frame_rate;
 	u32 max_operating_rate;
+};
+
+#define IRIS_CODEC_CAP_COUNT 5
+
+struct iris_codec_caps {
+	u32 codec;
+	u32 hfi_codec;
+	u32 domain;
+	u32 profiles;
+	struct platform_inst_caps limits;
 };
 
 enum platform_inst_fw_cap_type {
@@ -211,6 +229,8 @@ enum platform_inst_fw_cap_type {
 	SLICE_MODE,
 	SLICE_MAX_BYTES,
 	SLICE_MAX_MB,
+	DISPLAY_DELAY_ENABLE,
+	DISPLAY_DELAY,
 	INST_FW_CAP_MAX,
 };
 
@@ -249,6 +269,12 @@ struct iris_core_power {
 struct iris_inst_power {
 	u64 min_freq;
 	u32 icc_bw;
+	u64 dcvs_window_start_ns;
+	u64 dcvs_busy_start_ns;
+	u64 dcvs_busy_ns;
+	u32 dcvs_boost;
+	u32 dcvs_low_windows;
+	bool dcvs_at_max;
 };
 
 struct icc_vote_data {
@@ -266,6 +292,7 @@ enum platform_pm_domain_type {
 
 struct iris_firmware_data {
 	void (*init_hfi_ops)(struct iris_core *core);
+	bool hfi_4xx;
 
 	u32 core_arch;
 
@@ -316,6 +343,7 @@ struct iris_firmware_data {
 struct iris_firmware_desc {
 	const struct iris_firmware_data *firmware_data;
 	u32 (*get_vpu_buffer_size)(struct iris_inst *inst, enum iris_buffer_type buffer_type);
+	u32 (*get_vpu_buffer_count)(struct iris_inst *inst, enum iris_buffer_type buffer_type);
 	const char *fwname;
 };
 
@@ -325,6 +353,8 @@ struct iris_platform_data {
 	const struct vpu_ops *vpu_ops;
 	const struct icc_info *icc_tbl;
 	unsigned int icc_tbl_size;
+	const u32 *llcc_slice_tbl;
+	unsigned int llcc_slice_tbl_size;
 	const struct bw_info *bw_tbl_dec;
 	unsigned int bw_tbl_dec_size;
 	const char * const *pmdomain_tbl;
@@ -339,6 +369,7 @@ struct iris_platform_data {
 	const char * const *controller_rst_tbl;
 	unsigned int controller_rst_tbl_size;
 	u64 dma_mask;
+	bool secure_arp;
 	const u32 *inst_iris_fmts;
 	u32 inst_iris_fmts_size;
 	struct platform_inst_caps *inst_caps;

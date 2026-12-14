@@ -21,6 +21,7 @@
 
 #define HFI_CMD_SYS_INIT				0x10001
 #define HFI_CMD_SYS_PC_PREP				0x10002
+#define HFI_CMD_SYS_SET_RESOURCE			0x10003
 #define HFI_CMD_SYS_SET_PROPERTY			0x10005
 #define HFI_CMD_SYS_GET_PROPERTY			0x10006
 #define HFI_CMD_SYS_SESSION_INIT			0x10007
@@ -52,9 +53,11 @@
 #define HFI_EVENT_DATA_SEQUENCE_CHANGED_SUFFICIENT_BUF_RESOURCES   0x1000001
 #define HFI_EVENT_DATA_SEQUENCE_CHANGED_INSUFFICIENT_BUF_RESOURCES 0x1000002
 #define HFI_EVENT_SESSION_SEQUENCE_CHANGED			   0x1000003
+#define HFI_EVENT_RELEASE_BUFFER_REFERENCE			   0x1000006
 
 #define HFI_BUFFERFLAG_EOS				0x00000001
 #define HFI_BUFFERFLAG_TIMESTAMPINVALID			0x00000100
+#define HFI_BUFFERFLAG_READONLY				0x00000200
 
 #define HFI_FLUSH_OUTPUT				0x1000002
 #define HFI_FLUSH_OUTPUT2				0x1000003
@@ -70,6 +73,10 @@
 #define HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS		0x202001
 
 #define HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS		0x120300e
+#define HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS_4XX		0x100300b
+#define HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER		0x1203005
+#define HFI_OUTPUT_ORDER_DISPLAY			0x1000001
+#define HFI_OUTPUT_ORDER_DECODE				0x1000002
 #define HFI_PROPERTY_CONFIG_VDEC_ENTROPY		0x1204004
 
 #define HFI_BUFFER_INPUT				0x1
@@ -80,9 +87,13 @@
 #define HFI_BUFFER_INTERNAL_SCRATCH			0x6
 #define HFI_BUFFER_INTERNAL_SCRATCH_1			0x7
 #define HFI_BUFFER_INTERNAL_SCRATCH_2			0x8
+#define HFI_BUFFER_INTERNAL_RECON			0x9
 
+#define HFI_PROPERTY_SYS_DEBUG_CONFIG			0x1
 #define HFI_PROPERTY_SYS_CODEC_POWER_PLANE_CTRL		0x5
 #define HFI_PROPERTY_SYS_IMAGE_VERSION			0x6
+
+#define HFI_RESOURCE_SYSCACHE				0x2
 
 #define HFI_PROPERTY_PARAM_FRAME_SIZE			0x1001
 #define HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO	0x1002
@@ -99,7 +110,20 @@
 #define HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE		0x100300a
 #define HFI_CORE_ID_1					1
 #define HFI_COLOR_FORMAT_NV12				0x02
+#define HFI_COLOR_FORMAT_P010				0x4003
 #define HFI_COLOR_FORMAT_NV12_UBWC			0x8002
+#define HFI_COLOR_FORMAT_YUV420_TP10_UBWC		0xc002
+
+#define HFI_H264_PROFILE_BASELINE			BIT(0)
+#define HFI_H264_PROFILE_MAIN				BIT(1)
+#define HFI_H264_PROFILE_HIGH				BIT(2)
+#define HFI_H264_PROFILE_STEREO_HIGH			BIT(3)
+#define HFI_H264_PROFILE_MULTIVIEW_HIGH			BIT(4)
+#define HFI_H264_PROFILE_CONSTRAINED_BASE			BIT(5)
+#define HFI_H264_PROFILE_CONSTRAINED_HIGH			BIT(6)
+#define HFI_HEVC_PROFILE_MAIN				BIT(0)
+#define HFI_HEVC_PROFILE_MAIN10				BIT(1)
+#define HFI_HEVC_PROFILE_MAIN_STILL_PIC			BIT(2)
 
 #define HFI_MSG_SYS_INIT				0x20001
 #define HFI_MSG_SYS_SESSION_INIT			0x20006
@@ -155,6 +179,7 @@
 #define HFI_LTR_MODE_PERIODIC			0x2
 
 #define HFI_PROPERTY_PARAM_VENC_LTRMODE				0x200501c
+#define HFI_PROPERTY_PARAM_VENC_VUI_TIMING_INFO			0x200501e
 #define HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES		0x2005020
 #define HFI_PROPERTY_PARAM_VENC_HIER_P_MAX_NUM_ENH_LAYER	0x2005026
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE			0x2006001
@@ -164,6 +189,7 @@
 #define HFI_PROPERTY_CONFIG_VENC_USELTRFRAME			0x200600a
 #define HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER	0x2006008
 #define HFI_PROPERTY_CONFIG_VENC_HIER_P_ENH_LAYER		0x200600b
+#define HFI_PROPERTY_CONFIG_VENC_FRAME_QP			0x2006012
 
 struct hfi_pkt_hdr {
 	u32 size;
@@ -216,6 +242,23 @@ struct hfi_session_get_property_pkt {
 
 struct hfi_sys_pc_prep_pkt {
 	struct hfi_pkt_hdr hdr;
+};
+
+struct hfi_resource_subcache_type {
+	u32 size;
+	u32 sc_id;
+};
+
+struct hfi_resource_syscache_info_type {
+	u32 num_entries;
+	struct hfi_resource_subcache_type rg_subcache_entries[];
+};
+
+struct hfi_sys_set_resource_pkt {
+	struct hfi_pkt_hdr hdr;
+	u32 resource_handle;
+	u32 resource_type;
+	u32 resource_data[];
 };
 
 struct hfi_session_set_buffers_pkt {
@@ -301,6 +344,12 @@ struct hfi_msg_event_notify_pkt {
 	u32 ext_event_data[];
 };
 
+struct hfi_msg_event_release_buffer_ref_pkt {
+	u32 packet_buffer;
+	u32 extradata_buffer;
+	u32 output_tag;
+};
+
 struct hfi_msg_sys_init_done_pkt {
 	struct hfi_pkt_hdr hdr;
 	u32 error_type;
@@ -362,6 +411,10 @@ struct hfi_bit_depth {
 	u32 buffer_type;
 	u32 bit_depth;
 };
+
+#define HFI_BITDEPTH_8	0
+#define HFI_BITDEPTH_9	1
+#define HFI_BITDEPTH_10	2
 
 struct hfi_pic_struct {
 	u32 progressive_only;
@@ -455,6 +508,12 @@ struct hfi_bitrate {
 struct hfi_h264_entropy_control {
 	u32 entropy_mode;
 	u32 cabac_model;
+};
+
+struct hfi_vui_timing_info {
+	u32 enable;
+	u32 fixed_frame_rate;
+	u32 time_scale;
 };
 
 struct hfi_quantization_v2 {

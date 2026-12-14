@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/dma-buf.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -10,6 +11,7 @@
 #include <media/videobuf2-dma-contig.h>
 
 #include "iris_ctrls.h"
+#include "iris_common.h"
 #include "iris_vidc.h"
 #include "iris_instance.h"
 #include "iris_vdec.h"
@@ -140,6 +142,9 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;
+	if (inst->domain == DECODER &&
+	    inst->core->iris_firmware_data->hfi_4xx)
+		dst_vq->max_num_buffers = DEFAULT_MAX_HOST_BUF_COUNT;
 	dst_vq->dev = inst->core->dev;
 	dst_vq->lock = &inst->ctx_q_lock;
 
@@ -151,7 +156,7 @@ int iris_open(struct file *filp)
 	struct iris_core *core = video_drvdata(filp);
 	struct video_device *vdev;
 	struct iris_inst *inst;
-	u32 session_type;
+	u32 session_type, i;
 	int ret;
 
 	vdev = video_devdata(filp);
@@ -188,17 +193,8 @@ int iris_open(struct file *filp)
 	mutex_init(&inst->lock);
 	mutex_init(&inst->ctx_q_lock);
 
-	INIT_LIST_HEAD(&inst->buffers[BUF_BIN].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_ARP].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_COMV].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_NON_COMV].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_LINE].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_DPB].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_PERSIST].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_SCRATCH_1].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_SCRATCH_2].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_VPSS].list);
-	INIT_LIST_HEAD(&inst->buffers[BUF_PARTIAL].list);
+	for (i = 0; i < BUF_TYPE_MAX; i++)
+		INIT_LIST_HEAD(&inst->buffers[i].list);
 	init_completion(&inst->completion);
 	init_completion(&inst->flush_completion);
 
@@ -247,25 +243,6 @@ fail_v4l2_fh_deinit:
 	return ret;
 }
 
-static void iris_session_close(struct iris_inst *inst)
-{
-	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
-	bool wait_for_response = true;
-	int ret;
-
-	if (inst->state == IRIS_INST_DEINIT)
-		return;
-
-	reinit_completion(&inst->completion);
-
-	ret = hfi_ops->session_close(inst);
-	if (ret)
-		wait_for_response = false;
-
-	if (wait_for_response)
-		iris_wait_for_session_response(inst, false);
-}
-
 static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 plane)
 {
 	const struct iris_firmware_data *firmware_data = inst->core->iris_firmware_data;
@@ -309,11 +286,29 @@ static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 p
 int iris_close(struct file *filp)
 {
 	struct iris_inst *inst = iris_get_inst(filp);
+	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 
-	v4l2_ctrl_handler_free(&inst->ctrl_handler);
-	v4l2_m2m_ctx_release(inst->m2m_ctx);
+	if (m2m_ctx) {
+		vb2_queue_release(v4l2_m2m_get_dst_vq(m2m_ctx));
+		vb2_queue_release(v4l2_m2m_get_src_vq(m2m_ctx));
+		/*
+		 * Block IRQ handlers from touching m2m_ctx before freeing it, while
+		 * keeping inst->m2m_ctx valid for v4l2_m2m_ctx_release()->job_abort().
+		 */
+		mutex_lock(&inst->lock);
+		mutex_lock(&inst->core->lock);
+		inst->closing = true;
+		mutex_unlock(&inst->core->lock);
+		mutex_unlock(&inst->lock);
+		v4l2_m2m_ctx_release(m2m_ctx);
+	}
 	v4l2_m2m_release(inst->m2m_dev);
 	mutex_lock(&inst->lock);
+	mutex_lock(&inst->core->lock);
+	inst->closing = true;
+	inst->m2m_ctx = NULL;
+	inst->fh.m2m_ctx = NULL;
+	mutex_unlock(&inst->core->lock);
 	iris_session_close(inst);
 	iris_inst_change_state(inst, IRIS_INST_DEINIT);
 	iris_v4l2_fh_deinit(inst, filp);
@@ -323,6 +318,7 @@ int iris_close(struct file *filp)
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	iris_remove_session(inst);
 	mutex_unlock(&inst->lock);
+	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	iris_inst_put(inst);
 
 	return 0;
@@ -410,15 +406,17 @@ static int iris_enum_framesizes(struct file *filp, void *fh,
 	if (ret)
 		return ret;
 
-	caps = inst->core->iris_platform_data->inst_caps;
+	caps = iris_get_codec_caps(inst, fsize->pixel_format);
 
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise.min_width = caps->min_frame_width;
-	fsize->stepwise.max_width = caps->max_frame_width;
-	fsize->stepwise.step_width = STEP_WIDTH;
+	fsize->stepwise.max_width = inst->core->iris_firmware_data->hfi_4xx &&
+		fsize->pixel_format == V4L2_PIX_FMT_P010 ?
+		min(caps->max_frame_width, 4096U) : caps->max_frame_width;
+	fsize->stepwise.step_width = caps->frame_width_step ?: STEP_WIDTH;
 	fsize->stepwise.min_height = caps->min_frame_height;
 	fsize->stepwise.max_height = caps->max_frame_height;
-	fsize->stepwise.step_height = STEP_HEIGHT;
+	fsize->stepwise.step_height = caps->frame_height_step ?: STEP_HEIGHT;
 
 	return ret;
 }
@@ -446,20 +444,26 @@ static int iris_enum_frameintervals(struct file *filp, void *fh,
 	if (!fival->width || !fival->height)
 		return -EINVAL;
 
-	caps = inst->core->iris_platform_data->inst_caps;
+	caps = iris_get_codec_caps(inst, fival->pixel_format);
 	if (fival->width > caps->max_frame_width ||
 	    fival->width < caps->min_frame_width ||
 	    fival->height > caps->max_frame_height ||
 	    fival->height < caps->min_frame_height)
 		return -EINVAL;
 
+	if (core->iris_firmware_data->hfi_4xx &&
+	    fival->pixel_format == V4L2_PIX_FMT_P010 && fival->width > 4096)
+		return -EINVAL;
+
 	mbpf = NUM_MBS_PER_FRAME(fival->height, fival->width);
-	fps = DIV_ROUND_UP(core->iris_platform_data->max_core_mbps, mbpf);
+	if (mbpf > caps->max_mbpf)
+		return -EINVAL;
+	fps = (caps->max_mbps ? caps->max_mbps : core->iris_platform_data->max_core_mbps) / mbpf;
 
 	fival->type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
 	fival->stepwise.min.numerator = 1;
 	fival->stepwise.min.denominator =
-			min_t(u32, fps, MAXIMUM_FPS);
+			min_t(u32, fps, caps->max_frame_rate);
 	fival->stepwise.max.numerator = 1;
 	fival->stepwise.max.denominator = 1;
 	fival->stepwise.step.numerator = 1;
@@ -597,6 +601,7 @@ static int iris_dec_cmd(struct file *filp, void *fh,
 	struct iris_inst *inst = iris_get_inst(filp);
 	int ret = 0;
 
+	mutex_lock(&inst->ctx_q_lock);
 	mutex_lock(&inst->lock);
 
 	if (dec->cmd != V4L2_DEC_CMD_STOP && dec->cmd != V4L2_DEC_CMD_START) {
@@ -621,6 +626,7 @@ static int iris_dec_cmd(struct file *filp, void *fh,
 
 unlock:
 	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
 
 	return ret;
 }
@@ -678,6 +684,93 @@ static const struct vb2_ops iris_vb2_ops = {
 	.buf_queue                      = iris_vb2_buf_queue,
 };
 
+static int iris_check_capture_backing(struct iris_inst *inst, struct v4l2_buffer *b)
+{
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct vb2_buffer *vb;
+	struct iris_buffer *buf;
+	unsigned int i, num_planes;
+	int ret = 0;
+
+	if (b->type != q->type || b->memory != V4L2_MEMORY_DMABUF ||
+	    !b->m.planes || !b->length)
+		return 0;
+
+	mutex_lock(&inst->ctx_q_lock);
+	mutex_lock(&inst->lock);
+	vb = vb2_get_buffer(q, b->index);
+	if (!vb)
+		goto unlock;
+
+	buf = to_iris_buffer(to_vb2_v4l2_buffer(vb));
+	if (!(buf->attr & BUF_ATTR_READ_ONLY))
+		goto unlock;
+
+	/* vb2 would drop the firmware's mapping if any plane backing changes. */
+	num_planes = min_t(unsigned int, b->length, vb->num_planes);
+	for (i = 0; i < num_planes; i++) {
+		struct dma_buf *dmabuf = dma_buf_get(b->m.planes[i].m.fd);
+
+		if (IS_ERR(dmabuf)) {
+			ret = PTR_ERR(dmabuf);
+			goto unlock;
+		}
+		if (dmabuf != vb->planes[i].dbuf ||
+		    (b->m.planes[i].length ?: dmabuf->size) != vb->planes[i].length)
+			ret = -EBUSY;
+		dma_buf_put(dmabuf);
+		if (ret)
+			goto unlock;
+	}
+unlock:
+	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
+	return ret;
+}
+
+static int iris_dec_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
+{
+	int ret = iris_check_capture_backing(iris_get_inst(file), b);
+
+	return ret ?: v4l2_m2m_ioctl_qbuf(file, fh, b);
+}
+
+static int iris_dec_prepare_buf(struct file *file, void *fh, struct v4l2_buffer *b)
+{
+	int ret = iris_check_capture_backing(iris_get_inst(file), b);
+
+	return ret ?: v4l2_m2m_ioctl_prepare_buf(file, fh, b);
+}
+
+static int iris_dec_remove_bufs(struct file *file, void *fh, struct v4l2_remove_buffers *b)
+{
+	struct iris_inst *inst = iris_get_inst(file);
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	unsigned int i;
+
+	if (b->type != q->type)
+		return v4l2_m2m_ioctl_remove_bufs(file, fh, b);
+
+	if (b->count > q->max_num_buffers || b->index > q->max_num_buffers - b->count)
+		return -EINVAL;
+
+	mutex_lock(&inst->ctx_q_lock);
+	mutex_lock(&inst->lock);
+	for (i = b->index; i < b->index + b->count; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+		if (vb && to_iris_buffer(to_vb2_v4l2_buffer(vb))->attr & BUF_ATTR_READ_ONLY) {
+			mutex_unlock(&inst->lock);
+			mutex_unlock(&inst->ctx_q_lock);
+			return -EBUSY;
+		}
+	}
+	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
+
+	return v4l2_m2m_ioctl_remove_bufs(file, fh, b);
+}
+
 static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_dec = {
 	.vidioc_enum_fmt_vid_cap        = iris_enum_fmt,
 	.vidioc_enum_fmt_vid_out        = iris_enum_fmt,
@@ -691,11 +784,11 @@ static const struct v4l2_ioctl_ops iris_v4l2_ioctl_ops_dec = {
 	.vidioc_reqbufs                 = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf                = v4l2_m2m_ioctl_querybuf,
 	.vidioc_create_bufs             = v4l2_m2m_ioctl_create_bufs,
-	.vidioc_prepare_buf             = v4l2_m2m_ioctl_prepare_buf,
+	.vidioc_prepare_buf             = iris_dec_prepare_buf,
 	.vidioc_expbuf                  = v4l2_m2m_ioctl_expbuf,
-	.vidioc_qbuf                    = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf                    = iris_dec_qbuf,
 	.vidioc_dqbuf                   = v4l2_m2m_ioctl_dqbuf,
-	.vidioc_remove_bufs             = v4l2_m2m_ioctl_remove_bufs,
+	.vidioc_remove_bufs             = iris_dec_remove_bufs,
 	.vidioc_querycap                = iris_querycap,
 	.vidioc_g_selection             = iris_g_selection,
 	.vidioc_subscribe_event         = iris_subscribe_event,
