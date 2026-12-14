@@ -596,6 +596,22 @@ void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable)
 	}
 }
 
+void ipa_endpoint_modem_halt_all(struct ipa *ipa)
+{
+	u32 endpoint_id = 0;
+
+	ipa_endpoint_modem_hol_block_clear_all(ipa);
+
+	while (endpoint_id < ipa->endpoint_count) {
+		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id++];
+
+		if (endpoint->ee_id != GSI_EE_MODEM)
+			continue;
+
+		gsi_modem_channel_halt(&ipa->gsi, endpoint->channel_id);
+	}
+}
+
 /* Reset all modem endpoints to use the default exception endpoint */
 int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
 {
@@ -1861,14 +1877,14 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
 			ret, endpoint_id);
 }
 
-void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
+static int ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 {
 	struct device *dev = endpoint->ipa->dev;
 	struct gsi *gsi = &endpoint->ipa->gsi;
 	int ret;
 
 	if (!test_bit(endpoint->endpoint_id, endpoint->ipa->enabled))
-		return;
+		return 0;
 
 	if (!endpoint->toward_ipa) {
 		ipa_endpoint_replenish_disable(endpoint);
@@ -1876,19 +1892,26 @@ void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 	}
 
 	ret = gsi_channel_suspend(gsi, endpoint->channel_id);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "error %d suspending channel %u\n", ret,
 			endpoint->channel_id);
+		if (!endpoint->toward_ipa) {
+			(void)ipa_endpoint_program_suspend(endpoint, false);
+			ipa_endpoint_replenish_enable(endpoint);
+		}
+	}
+
+	return ret;
 }
 
-void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
+static int ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
 {
 	struct device *dev = endpoint->ipa->dev;
 	struct gsi *gsi = &endpoint->ipa->gsi;
 	int ret;
 
 	if (!test_bit(endpoint->endpoint_id, endpoint->ipa->enabled))
-		return;
+		return 0;
 
 	if (!endpoint->toward_ipa)
 		(void)ipa_endpoint_program_suspend(endpoint, false);
@@ -1899,30 +1922,75 @@ void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
 			endpoint->channel_id);
 	else if (!endpoint->toward_ipa)
 		ipa_endpoint_replenish_enable(endpoint);
+
+	return ret;
 }
 
-void ipa_endpoint_suspend(struct ipa *ipa)
+/* On IPA v4.1 the command channel stays started across clock gating.
+ * Both transitions handle the two RX pipes before the modem TX pipe.
+ */
+static const enum ipa_endpoint_name ipa_v4_1_data_endpoints[] = {
+	IPA_ENDPOINT_AP_MODEM_RX,
+	IPA_ENDPOINT_AP_LAN_RX,
+	IPA_ENDPOINT_AP_MODEM_TX,
+};
+
+int ipa_endpoint_suspend(struct ipa *ipa)
 {
-	if (!ipa->setup_complete)
-		return;
+	struct ipa_endpoint **map = ipa->name_map;
+	u32 i;
 
-	if (ipa->modem_netdev)
-		ipa_modem_suspend(ipa->modem_netdev);
+	if (ipa->version == IPA_VERSION_4_1) {
+		for (i = 0; i < ARRAY_SIZE(ipa_v4_1_data_endpoints); i++) {
+			int ret;
 
-	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
-	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
+			ret = ipa_endpoint_suspend_one(map[ipa_v4_1_data_endpoints[i]]);
+			if (ret) {
+				while (i--)
+					ipa_endpoint_resume_one(map[ipa_v4_1_data_endpoints[i]]);
+				if (ipa->modem_netdev)
+					ipa_modem_wake_queue(ipa->modem_netdev);
+				return ret;
+			}
+		}
+		return 0;
+	}
+
+	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_MODEM_RX]);
+	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_MODEM_TX]);
+	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_LAN_RX]);
+	ipa_endpoint_suspend_one(map[IPA_ENDPOINT_AP_COMMAND_TX]);
+
+	return 0;
 }
 
-void ipa_endpoint_resume(struct ipa *ipa)
+int ipa_endpoint_resume(struct ipa *ipa)
 {
-	if (!ipa->setup_complete)
-		return;
+	struct ipa_endpoint **map = ipa->name_map;
+	u32 i;
 
-	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
-	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
+	if (ipa->version == IPA_VERSION_4_1) {
+		for (i = 0; i < ARRAY_SIZE(ipa_v4_1_data_endpoints); i++) {
+			int ret;
+
+			ret = ipa_endpoint_resume_one(map[ipa_v4_1_data_endpoints[i]]);
+			if (ret) {
+				while (i--)
+					ipa_endpoint_suspend_one(map[ipa_v4_1_data_endpoints[i]]);
+				return ret;
+			}
+		}
+	} else {
+		ipa_endpoint_resume_one(map[IPA_ENDPOINT_AP_COMMAND_TX]);
+		ipa_endpoint_resume_one(map[IPA_ENDPOINT_AP_LAN_RX]);
+		ipa_endpoint_resume_one(map[IPA_ENDPOINT_AP_MODEM_TX]);
+		ipa_endpoint_resume_one(map[IPA_ENDPOINT_AP_MODEM_RX]);
+	}
 
 	if (ipa->modem_netdev)
-		ipa_modem_resume(ipa->modem_netdev);
+		ipa_modem_wake_queue(ipa->modem_netdev);
+
+	return 0;
 }
 
 static void ipa_endpoint_setup_one(struct ipa_endpoint *endpoint)

@@ -191,8 +191,8 @@ static u32 ch_c_cntxt_0_type_encode(enum ipa_version version,
 	return val | reg_encode(reg, CHTYPE_PROTOCOL_MSB, type);
 }
 
-/* Update the GSI IRQ type register with the cached value */
-static void gsi_irq_type_update(struct gsi *gsi, u32 val)
+/* Update the GSI IRQ type register with the cached value (irq_lock held) */
+static void __gsi_irq_type_update(struct gsi *gsi, u32 val)
 {
 	const struct reg *reg = gsi_reg(gsi, CNTXT_TYPE_IRQ_MSK);
 
@@ -200,14 +200,31 @@ static void gsi_irq_type_update(struct gsi *gsi, u32 val)
 	iowrite32(val, gsi->virt + reg_offset(reg));
 }
 
+static void gsi_irq_type_update(struct gsi *gsi, u32 val)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	__gsi_irq_type_update(gsi, val);
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
+}
+
 static void gsi_irq_type_enable(struct gsi *gsi, enum gsi_irq_type_id type_id)
 {
-	gsi_irq_type_update(gsi, gsi->type_enabled_bitmap | type_id);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	__gsi_irq_type_update(gsi, gsi->type_enabled_bitmap | type_id);
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
 }
 
 static void gsi_irq_type_disable(struct gsi *gsi, enum gsi_irq_type_id type_id)
 {
-	gsi_irq_type_update(gsi, gsi->type_enabled_bitmap & ~type_id);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	__gsi_irq_type_update(gsi, gsi->type_enabled_bitmap & ~type_id);
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
 }
 
 /* Event ring commands are performed one at a time.  Their completion
@@ -277,24 +294,7 @@ static void gsi_irq_ch_ctrl_disable(struct gsi *gsi)
 	iowrite32(0, gsi->virt + reg_offset(reg));
 }
 
-static void gsi_irq_ieob_enable_one(struct gsi *gsi, u32 evt_ring_id)
-{
-	bool enable_ieob = !gsi->ieob_enabled_bitmap;
-	const struct reg *reg;
-	u32 val;
-
-	gsi->ieob_enabled_bitmap |= BIT(evt_ring_id);
-
-	reg = gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_MSK);
-	val = gsi->ieob_enabled_bitmap;
-	iowrite32(val, gsi->virt + reg_offset(reg));
-
-	/* Enable the interrupt type if this is the first channel enabled */
-	if (enable_ieob)
-		gsi_irq_type_enable(gsi, GSI_IEOB);
-}
-
-static void gsi_irq_ieob_disable(struct gsi *gsi, u32 event_mask)
+static void __gsi_irq_ieob_disable(struct gsi *gsi, u32 event_mask)
 {
 	const struct reg *reg;
 	u32 val;
@@ -303,11 +303,51 @@ static void gsi_irq_ieob_disable(struct gsi *gsi, u32 event_mask)
 
 	/* Disable the interrupt type if this was the last enabled channel */
 	if (!gsi->ieob_enabled_bitmap)
-		gsi_irq_type_disable(gsi, GSI_IEOB);
+		__gsi_irq_type_update(gsi, gsi->type_enabled_bitmap & ~GSI_IEOB);
 
 	reg = gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_MSK);
 	val = gsi->ieob_enabled_bitmap;
 	iowrite32(val, gsi->virt + reg_offset(reg));
+}
+
+static void gsi_irq_ieob_enable_one(struct gsi *gsi, u32 evt_ring_id)
+{
+	const struct reg *reg;
+	unsigned long flags;
+	bool enable_ieob;
+	u32 val;
+
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	/* A poll that already called napi_complete() may arrive after
+	 * gsi_suspend() disabled NAPI; skip touching gated GSI MMIO and
+	 * let gsi_resume() reschedule and re-enable IEOB.
+	 */
+	if (gsi->irq_suspended) {
+		spin_unlock_irqrestore(&gsi->irq_lock, flags);
+		return;
+	}
+
+	enable_ieob = !gsi->ieob_enabled_bitmap;
+	gsi->ieob_enabled_bitmap |= BIT(evt_ring_id);
+
+	reg = gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_MSK);
+	val = gsi->ieob_enabled_bitmap;
+	iowrite32(val, gsi->virt + reg_offset(reg));
+
+	/* Enable the interrupt type if this is the first channel enabled */
+	if (enable_ieob)
+		__gsi_irq_type_update(gsi, gsi->type_enabled_bitmap | GSI_IEOB);
+
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
+}
+
+static void gsi_irq_ieob_disable(struct gsi *gsi, u32 event_mask)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	__gsi_irq_ieob_disable(gsi, event_mask);
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
 }
 
 static void gsi_irq_ieob_disable_one(struct gsi *gsi, u32 evt_ring_id)
@@ -327,7 +367,7 @@ static void gsi_irq_enable(struct gsi *gsi)
 	reg = gsi_reg(gsi, CNTXT_GLOB_IRQ_EN);
 	iowrite32(ERROR_INT, gsi->virt + reg_offset(reg));
 
-	gsi_irq_type_update(gsi, gsi->type_enabled_bitmap | GSI_GLOB_EE);
+	gsi_irq_type_enable(gsi, GSI_GLOB_EE);
 
 	/* General GSI interrupts are reported to all EEs; if they occur
 	 * they are unrecoverable (without reset).  A breakpoint interrupt
@@ -340,7 +380,7 @@ static void gsi_irq_enable(struct gsi *gsi)
 	val |= MCS_STACK_OVRFLOW;
 	iowrite32(val, gsi->virt + reg_offset(reg));
 
-	gsi_irq_type_update(gsi, gsi->type_enabled_bitmap | GSI_GENERAL);
+	gsi_irq_type_enable(gsi, GSI_GENERAL);
 }
 
 /* Disable all GSI interrupt types */
@@ -953,6 +993,8 @@ int gsi_channel_start(struct gsi *gsi, u32 channel_id)
 	if (ret) {
 		gsi_irq_ieob_disable_one(gsi, channel->evt_ring_id);
 		napi_disable(&channel->napi);
+	} else {
+		gsi->started_bitmap |= BIT(channel_id);
 	}
 
 	return ret;
@@ -1005,6 +1047,7 @@ int gsi_channel_stop(struct gsi *gsi, u32 channel_id)
 		return ret;
 
 	/* Disable the completion interrupt and NAPI if successful */
+	gsi->started_bitmap &= ~BIT(channel_id);
 	gsi_irq_ieob_disable_one(gsi, channel->evt_ring_id);
 	napi_disable(&channel->napi);
 
@@ -1055,16 +1098,106 @@ int gsi_channel_resume(struct gsi *gsi, u32 channel_id)
 	return __gsi_channel_start(channel, true);
 }
 
-/* Prevent all GSI interrupts while suspended */
+static bool gsi_evt_ring_pending(struct gsi *gsi, u32 evt_ring_id)
+{
+	struct gsi_ring *ring = &gsi->evt_ring[evt_ring_id].ring;
+	const struct reg *reg = gsi_reg(gsi, EV_CH_E_CNTXT_4);
+	u32 offset = reg_n_offset(reg, evt_ring_id);
+	u32 index;
+
+	index = gsi_ring_index(ring, ioread32(gsi->virt + offset));
+
+	return index != ring->index % ring->count;
+}
+
+/* Prevent all GSI interrupts and drain NAPI polls while suspended */
 void gsi_suspend(struct gsi *gsi)
 {
+	u32 mask = gsi->started_bitmap;
+	unsigned long flags;
+
 	disable_irq(gsi->irq);
+
+	/* Ensure no poll scheduled before disable_irq() runs past suspend. */
+	while (mask) {
+		u32 channel_id = __ffs(mask);
+
+		mask ^= BIT(channel_id);
+		napi_disable(&gsi->channel[channel_id].napi);
+	}
+
+	/* Serialize against any poll between napi_complete() and IEOB unmask. */
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	gsi->irq_suspended = true;
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
+}
+
+/* Check whether all started channels have empty event rings and finished polls.
+ * Must be called after gsi_suspend() while IPA clocks are still enabled.
+ */
+bool gsi_channels_idle(struct gsi *gsi)
+{
+	u32 mask = gsi->started_bitmap;
+
+	while (mask) {
+		u32 channel_id = __ffs(mask);
+		struct gsi_channel *channel = &gsi->channel[channel_id];
+		u32 evt_ring_id = channel->evt_ring_id;
+
+		mask ^= BIT(channel_id);
+		if (!(gsi->ieob_enabled_bitmap & BIT(evt_ring_id)))
+			return false;
+		if (gsi_evt_ring_pending(gsi, evt_ring_id))
+			return false;
+	}
+
+	return true;
 }
 
 /* Allow all GSI interrupts again when resuming */
 void gsi_resume(struct gsi *gsi)
 {
+	u32 mask = gsi->started_bitmap;
+	u32 resched_mask = 0;
+	u32 disable_ieob_mask = 0;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gsi->irq_lock, flags);
+	gsi->irq_suspended = false;
+	while (mask) {
+		u32 channel_id = __ffs(mask);
+		struct gsi_channel *channel = &gsi->channel[channel_id];
+		u32 evt_ring_id = channel->evt_ring_id;
+		bool ieob_enabled = gsi->ieob_enabled_bitmap & BIT(evt_ring_id);
+
+		mask ^= BIT(channel_id);
+		if (!ieob_enabled) {
+			resched_mask |= BIT(channel_id);
+		} else if (gsi_evt_ring_pending(gsi, evt_ring_id)) {
+			disable_ieob_mask |= BIT(evt_ring_id);
+			resched_mask |= BIT(channel_id);
+		}
+	}
+	if (disable_ieob_mask)
+		__gsi_irq_ieob_disable(gsi, disable_ieob_mask);
+	spin_unlock_irqrestore(&gsi->irq_lock, flags);
+
+	mask = gsi->started_bitmap;
+	while (mask) {
+		u32 channel_id = __ffs(mask);
+
+		mask ^= BIT(channel_id);
+		napi_enable(&gsi->channel[channel_id].napi);
+	}
+
 	enable_irq(gsi->irq);
+
+	while (resched_mask) {
+		u32 channel_id = __ffs(resched_mask);
+
+		resched_mask ^= BIT(channel_id);
+		napi_schedule(&gsi->channel[channel_id].napi);
+	}
 }
 
 void gsi_trans_tx_committed(struct gsi_trans *trans)
@@ -1253,8 +1386,8 @@ static void gsi_isr_gp_int1(struct gsi *gsi)
 	 * "owns" channels even when the AP allocates them, and have no
 	 * way of knowing whether a modem channel's state has been changed.
 	 *
-	 * We also use GENERIC commands to enable/disable channel flow
-	 * control for IPA v4.2+.
+	 * IPA v4.1 also halts modem channels before a modem restart.
+	 * IPA v4.2+ uses GENERIC commands for channel flow control.
 	 *
 	 * It is recommended that we halt the modem channels we allocated
 	 * when shutting down, but it's possible the channel isn't running
@@ -1822,7 +1955,7 @@ static int gsi_modem_channel_alloc(struct gsi *gsi, u32 channel_id)
 				   GSI_GENERIC_ALLOCATE_CHANNEL, 0);
 }
 
-static void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
+static void __gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
 {
 	u32 retries = GSI_CHANNEL_MODEM_HALT_RETRIES;
 	int ret;
@@ -1835,6 +1968,13 @@ static void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
 	if (ret)
 		dev_err(gsi->dev, "error %d halting modem channel %u\n",
 			ret, channel_id);
+}
+
+void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id)
+{
+	mutex_lock(&gsi->mutex);
+	__gsi_modem_channel_halt(gsi, channel_id);
+	mutex_unlock(&gsi->mutex);
 }
 
 /* Enable or disable flow control for a modem GSI TX channel (IPA v4.2+) */
@@ -1919,7 +2059,7 @@ err_unwind_modem:
 
 		mask ^= BIT(channel_id);
 
-		gsi_modem_channel_halt(gsi, channel_id);
+		__gsi_modem_channel_halt(gsi, channel_id);
 	}
 
 err_unwind:
@@ -1946,7 +2086,7 @@ static void gsi_channel_teardown(struct gsi *gsi)
 
 		mask ^= BIT(channel_id);
 
-		gsi_modem_channel_halt(gsi, channel_id);
+		__gsi_modem_channel_halt(gsi, channel_id);
 	}
 
 	channel_id = gsi->channel_count - 1;
@@ -2386,6 +2526,7 @@ int gsi_init(struct gsi *gsi, struct platform_device *pdev,
 		goto err_reg_exit;
 
 	mutex_init(&gsi->mutex);
+	spin_lock_init(&gsi->irq_lock);
 
 	return 0;
 

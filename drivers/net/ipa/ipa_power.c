@@ -143,11 +143,29 @@ static void ipa_power_disable(struct ipa *ipa)
 static int ipa_runtime_suspend(struct device *dev)
 {
 	struct ipa *ipa = dev_get_drvdata(dev);
+	int ret;
 
 	/* Endpoints aren't usable until setup is complete */
 	if (ipa->setup_complete) {
-		ipa_endpoint_suspend(ipa);
+		ret = ipa_endpoint_suspend(ipa);
+		if (ret) {
+			if (ret == -EAGAIN)
+				pm_runtime_mark_last_busy(dev);
+			return ret;
+		}
+
 		gsi_suspend(&ipa->gsi);
+		if (!gsi_channels_idle(&ipa->gsi)) {
+			gsi_resume(&ipa->gsi);
+			ret = ipa_endpoint_resume(ipa);
+			if (ret) {
+				gsi_suspend(&ipa->gsi);
+				ipa_power_disable(ipa);
+				return ret;
+			}
+			pm_runtime_mark_last_busy(dev);
+			return -EAGAIN;
+		}
 	}
 
 	ipa_power_disable(ipa);
@@ -167,7 +185,12 @@ static int ipa_runtime_resume(struct device *dev)
 	/* Endpoints aren't usable until setup is complete */
 	if (ipa->setup_complete) {
 		gsi_resume(&ipa->gsi);
-		ipa_endpoint_resume(ipa);
+		ret = ipa_endpoint_resume(ipa);
+		if (ret) {
+			gsi_suspend(&ipa->gsi);
+			ipa_power_disable(ipa);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -176,6 +199,7 @@ static int ipa_runtime_resume(struct device *dev)
 static int ipa_suspend(struct device *dev)
 {
 	struct ipa *ipa = dev_get_drvdata(dev);
+	int ret;
 
 	/* Increment the disable depth to ensure that the IRQ won't
 	 * be re-enabled until the matching _enable call in
@@ -188,7 +212,11 @@ static int ipa_suspend(struct device *dev)
 	 */
 	ipa_interrupt_irq_disable(ipa);
 
-	return pm_runtime_force_suspend(dev);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		ipa_interrupt_irq_enable(ipa);
+
+	return ret;
 }
 
 static int ipa_resume(struct device *dev)

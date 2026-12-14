@@ -39,6 +39,7 @@ enum ipa_endpoint_name {
 	IPA_ENDPOINT_MODEM_AP_TX,
 	IPA_ENDPOINT_MODEM_AP_RX,
 	IPA_ENDPOINT_MODEM_DL_NLO_TX,
+	IPA_ENDPOINT_MODEM_LTE_WIFI_AGGR_RX,
 	IPA_ENDPOINT_COUNT,	/* Number of names (not an index) */
 };
 
@@ -176,6 +177,7 @@ struct ipa_endpoint {
 void ipa_endpoint_modem_hol_block_clear_all(struct ipa *ipa);
 
 void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable);
+void ipa_endpoint_modem_halt_all(struct ipa *ipa);
 
 int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa);
 
@@ -184,11 +186,8 @@ int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb);
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint);
 void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint);
 
-void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint);
-void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint);
-
-void ipa_endpoint_suspend(struct ipa *ipa);
-void ipa_endpoint_resume(struct ipa *ipa);
+int ipa_endpoint_suspend(struct ipa *ipa);
+int ipa_endpoint_resume(struct ipa *ipa);
 
 void ipa_endpoint_setup(struct ipa *ipa);
 void ipa_endpoint_teardown(struct ipa *ipa);
