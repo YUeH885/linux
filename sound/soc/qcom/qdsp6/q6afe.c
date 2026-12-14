@@ -1550,27 +1550,36 @@ struct q6afe_port *q6afe_tfadsp_get_port(struct device *dev, int dai_id)
 	of_node_put(afe_np);
 	if (!afe_dev)
 		return ERR_PTR(-EPROBE_DEFER);
-	/* Supplier registration may still be probing when it becomes visible. */
+	/* Serialize with q6afe_remove() while acquiring a reference to afe. */
+	device_lock(afe_dev);
 	if (!device_is_bound(afe_dev)) {
+		device_unlock(afe_dev);
 		put_device(afe_dev);
 		return ERR_PTR(-EPROBE_DEFER);
 	}
-	link = device_link_add(dev, afe_dev, DL_FLAG_AUTOREMOVE_CONSUMER);
-	if (!link) {
-		put_device(afe_dev);
-		return ERR_PTR(-EINVAL);
-	}
 	afe = dev_get_drvdata(afe_dev);
 	if (!afe) {
+		device_unlock(afe_dev);
 		put_device(afe_dev);
 		return ERR_PTR(-EPROBE_DEFER);
 	}
 	if (READ_ONCE(afe->service_down)) {
+		device_unlock(afe_dev);
 		put_device(afe_dev);
 		return ERR_PTR(-ENETRESET);
 	}
+	kref_get(&afe->refcount);
+	device_unlock(afe_dev);
+
+	link = device_link_add(dev, afe_dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link) {
+		q6afe_put(afe);
+		put_device(afe_dev);
+		return ERR_PTR(-EINVAL);
+	}
 
 	port = q6afe_port_get_from_afe(afe, dev, dai_id);
+	q6afe_put(afe);
 	put_device(afe_dev);
 	if (IS_ERR(port))
 		return port;
