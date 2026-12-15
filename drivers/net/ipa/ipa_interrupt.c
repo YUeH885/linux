@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/types.h>
 
 #include "ipa.h"
@@ -104,6 +105,20 @@ static void ipa_interrupt_process(struct ipa_interrupt *interrupt, u32 irq_id)
 		iowrite32(mask, ipa->reg_virt + offset);
 		break;
 	}
+}
+
+static irqreturn_t ipa_isr(int irq, void *dev_id)
+{
+	struct ipa_interrupt *interrupt = dev_id;
+
+	/*
+	 * Report wakeup events synchronously from the hardirq handler so
+	 * suspend wakeups increment wakeup_count before system resume clears
+	 * events_check_enabled.
+	 */
+	pm_wakeup_event(interrupt->ipa->dev, 0);
+
+	return IRQ_WAKE_THREAD;
 }
 
 /* IPA IRQ handler is threaded */
@@ -267,7 +282,7 @@ int ipa_interrupt_config(struct ipa *ipa)
 	reg = ipa_reg(ipa, IPA_IRQ_EN);
 	iowrite32(0, ipa->reg_virt + reg_offset(reg));
 
-	ret = request_threaded_irq(irq, NULL, ipa_isr_thread, IRQF_ONESHOT,
+	ret = request_threaded_irq(irq, ipa_isr, ipa_isr_thread, IRQF_ONESHOT,
 				   "ipa", interrupt);
 	if (ret) {
 		dev_err(dev, "error %d requesting \"ipa\" IRQ\n", ret);
