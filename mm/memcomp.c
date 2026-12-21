@@ -3560,3 +3560,7 @@ static int __init memcomp_sysfs_init(void)
 }
 subsys_initcall(memcomp_sysfs_init);
 #endif
+
+#ifdef CONFIG_MEMCOMP_KUNIT_TEST
+#include "memcomp/tests/kunit_test.h"
+#endif

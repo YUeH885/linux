@@ -160,6 +160,15 @@ config MEMCOMP_DEBUG_STATS
 	  These counters add hot-path accounting and are intended for
 	  diagnosis and tuning.  If unsure, say N.
 
+config MEMCOMP_KUNIT_TEST
+	bool "KUnit tests for memcomp" if !KUNIT_ALL_TESTS
+	depends on MEMCOMP && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests covering memcomp's encoding, compression/decompression
+	  via crypto_acomp and zsmalloc, anonymous and shmem lifecycles, rollback,
+	  workingset shadow handoff, and memcg private_id accounting.
+
 config ZSMALLOC
 	tristate
 
