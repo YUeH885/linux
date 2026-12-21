@@ -30,6 +30,8 @@ enum softleaf_type {
 	SOFTLEAF_DEVICE_EXCLUSIVE,
 	/* H/W posion types. */
 	SOFTLEAF_HWPOISON,
+	/* In-memory compressed page types. */
+	SOFTLEAF_MEMCOMP,
 	/* Marker types. */
 	SOFTLEAF_MARKER,
 };
@@ -190,6 +192,10 @@ static inline enum softleaf_type softleaf_type(softleaf_t entry)
 	case SWP_HWPOISON:
 		return SOFTLEAF_HWPOISON;
 #endif
+#ifdef CONFIG_MEMCOMP
+	case SWP_MEMCOMP:
+		return SOFTLEAF_MEMCOMP;
+#endif
 	case SWP_PTE_MARKER:
 		return SOFTLEAF_MARKER;
 	}
@@ -208,6 +214,21 @@ static inline enum softleaf_type softleaf_type(softleaf_t entry)
 static inline bool softleaf_is_swap(softleaf_t entry)
 {
 	return softleaf_type(entry) == SOFTLEAF_SWAP;
+}
+
+/**
+ * softleaf_is_memcomp() - Is this leaf entry a memcomp entry?
+ * @entry: Leaf entry.
+ *
+ * Returns: true if the leaf entry is a memcomp entry, otherwise false.
+ */
+static inline bool softleaf_is_memcomp(softleaf_t entry)
+{
+#ifdef CONFIG_MEMCOMP
+	return softleaf_type(entry) == SOFTLEAF_MEMCOMP;
+#else
+	return false;
+#endif
 }
 
 /**
