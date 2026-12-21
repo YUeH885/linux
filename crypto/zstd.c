@@ -18,45 +18,77 @@
 
 
 #define ZSTD_DEF_LEVEL		3
+#define ZSTD_PAGE_LEVEL		-1
 #define ZSTD_MAX_WINDOWLOG	18
 #define ZSTD_MAX_SIZE		BIT(ZSTD_MAX_WINDOWLOG)
 
 struct zstd_ctx {
 	zstd_cctx *cctx;
 	zstd_dctx *dctx;
-	size_t wksp_size;
+	void *cwksp;
+	void *dwksp;
+	size_t cwksp_size;
+	size_t dwksp_size;
 	zstd_parameters params;
-	u8 wksp[] __aligned(8) __counted_by(wksp_size);
+	zstd_parameters page_params;
 };
 
 static DEFINE_MUTEX(zstd_stream_lock);
 
+static void zstd_free_stream(void *p)
+{
+	struct zstd_ctx *ctx = p;
+
+	if (!ctx)
+		return;
+	kvfree(ctx->dwksp);
+	kvfree(ctx->cwksp);
+	kfree(ctx);
+}
+
 static void *zstd_alloc_stream(void)
 {
-	zstd_parameters params;
+	zstd_parameters params, page_params;
+	size_t cwksp_size, dwksp_size;
 	struct zstd_ctx *ctx;
-	size_t wksp_size;
 
 	params = zstd_get_params(ZSTD_DEF_LEVEL, ZSTD_MAX_SIZE);
+	page_params = zstd_get_params(ZSTD_PAGE_LEVEL, PAGE_SIZE);
 
-	wksp_size = max(zstd_cstream_workspace_bound(&params.cParams),
-			zstd_dstream_workspace_bound(ZSTD_MAX_SIZE));
-	if (!wksp_size)
+	cwksp_size = max(zstd_cstream_workspace_bound(&params.cParams),
+			 zstd_cctx_workspace_bound(&page_params.cParams));
+	dwksp_size = zstd_dstream_workspace_bound(ZSTD_MAX_SIZE);
+	if (!cwksp_size || !dwksp_size)
 		return ERR_PTR(-EINVAL);
 
-	ctx = kvmalloc_flex(*ctx, wksp, wksp_size);
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return ERR_PTR(-ENOMEM);
 
+	/*
+	 * Separate cctx/dctx workspaces let compress and decompress stay
+	 * persistent across calls instead of reinitializing tables per page.
+	 */
+	ctx->cwksp = kvmalloc(cwksp_size, GFP_KERNEL);
+	ctx->dwksp = kvmalloc(dwksp_size, GFP_KERNEL);
+	if (!ctx->cwksp || !ctx->dwksp) {
+		zstd_free_stream(ctx);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	ctx->cctx = zstd_init_cctx(ctx->cwksp, cwksp_size);
+	ctx->dctx = zstd_init_dctx(ctx->dwksp, dwksp_size);
+	if (!ctx->cctx || !ctx->dctx) {
+		zstd_free_stream(ctx);
+		return ERR_PTR(-EINVAL);
+	}
+
 	ctx->params = params;
-	ctx->wksp_size = wksp_size;
+	ctx->page_params = page_params;
+	ctx->cwksp_size = cwksp_size;
+	ctx->dwksp_size = dwksp_size;
 
 	return ctx;
-}
-
-static void zstd_free_stream(void *ctx)
-{
-	kvfree(ctx);
 }
 
 static struct crypto_acomp_streams zstd_streams = {
@@ -78,14 +110,12 @@ static int zstd_init(struct crypto_acomp *acomp_tfm)
 static int zstd_compress_one(struct acomp_req *req, struct zstd_ctx *ctx,
 			     const void *src, void *dst, unsigned int *dlen)
 {
+	const zstd_parameters *params;
 	size_t out_len;
 
-	ctx->cctx = zstd_init_cctx(ctx->wksp, ctx->wksp_size);
-	if (!ctx->cctx)
-		return -EINVAL;
-
+	params = (req->slen <= PAGE_SIZE) ? &ctx->page_params : &ctx->params;
 	out_len = zstd_compress_cctx(ctx->cctx, dst, req->dlen, src, req->slen,
-				     &ctx->params);
+				     params);
 	if (zstd_is_error(out_len))
 		return -EINVAL;
 
@@ -129,7 +159,7 @@ static int zstd_compress(struct acomp_req *req)
 
 		do {
 			scur = acomp_walk_next_src(&walk);
-			if (dcur == req->dlen && scur == req->slen) {
+			if (!stream_initialized && dcur == req->dlen && scur == req->slen) {
 				ret = zstd_compress_one(req, ctx, walk.src.virt.addr,
 							walk.dst.virt.addr, &total_out);
 				acomp_walk_done_src(&walk, scur);
@@ -138,15 +168,19 @@ static int zstd_compress(struct acomp_req *req)
 			}
 
 			if (!stream_initialized) {
-				ctx->cctx = zstd_init_cstream(&ctx->params, 0,
-							      ctx->wksp, ctx->wksp_size);
-				if (!ctx->cctx) {
+				zstd_cstream *cstream;
+
+				cstream = zstd_init_cstream(&ctx->params, 0,
+							    ctx->cwksp,
+							    ctx->cwksp_size);
+				if (!cstream) {
 					/* Release in the reverse of the map order. */
 					acomp_walk_done_src(&walk, 0);
 					acomp_walk_done_dst(&walk, 0);
 					ret = -EINVAL;
 					goto out;
 				}
+				ctx->cctx = cstream;
 				stream_initialized = true;
 			}
 
@@ -200,10 +234,6 @@ static int zstd_decompress_one(struct acomp_req *req, struct zstd_ctx *ctx,
 {
 	size_t out_len;
 
-	ctx->dctx = zstd_init_dctx(ctx->wksp, ctx->wksp_size);
-	if (!ctx->dctx)
-		return -EINVAL;
-
 	out_len = zstd_decompress_dctx(ctx->dctx, dst, req->dlen, src, req->slen);
 	if (zstd_is_error(out_len))
 		return -EINVAL;
@@ -245,7 +275,7 @@ static int zstd_decompress(struct acomp_req *req)
 
 		do {
 			dcur = acomp_walk_next_dst(&walk);
-			if (dcur == req->dlen && scur == req->slen) {
+			if (!stream_initialized && dcur == req->dlen && scur == req->slen) {
 				ret = zstd_decompress_one(req, ctx, walk.src.virt.addr,
 							  walk.dst.virt.addr, &total_out);
 				acomp_walk_done_dst(&walk, dcur);
@@ -259,9 +289,7 @@ static int zstd_decompress(struct acomp_req *req)
 			}
 
 			if (!stream_initialized) {
-				ctx->dctx = zstd_init_dstream(ZSTD_MAX_SIZE, ctx->wksp,
-							      ctx->wksp_size);
-				if (!ctx->dctx) {
+				if (zstd_is_error(zstd_reset_dstream(ctx->dctx))) {
 					/* Release in the reverse of the map order. */
 					acomp_walk_done_dst(&walk, 0);
 					acomp_walk_done_src(&walk, 0);
