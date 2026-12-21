@@ -58,6 +58,7 @@
 #include <linux/pagemap.h>
 #include <linux/swap.h>
 #include <linux/leafops.h>
+#include <linux/memcomp.h>
 #include <linux/slab.h>
 #include <linux/init.h>
 #include <linux/ksm.h>
@@ -1974,7 +1975,8 @@ static inline unsigned int folio_unmap_pte_batch(struct folio *folio,
 	max_nr = (end_addr - addr) >> PAGE_SHIFT;
 
 	/* We only support lazyfree or file folios batching for now ... */
-	if (folio_test_anon(folio) && folio_test_swapbacked(folio))
+	if (folio_test_anon(folio) &&
+	    (folio_test_swapbacked(folio) || folio_memcomp_reserved(folio)))
 		return 1;
 
 	if (pte_unused(pte))
@@ -2155,10 +2157,16 @@ static bool ttu_anon_swapbacked_folio(struct vm_area_struct *vma,
 	const bool anon_exclusive = folio_test_anon(folio) &&
 				    PageAnonExclusive(page);
 	swp_entry_t entry = folio_page_swap_entry(folio, page);
+	bool reserved = folio_memcomp_reserved(folio);
 	struct mm_struct *mm = vma->vm_mm;
 
-	if (folio_dup_swap(folio, page) < 0)
-		return false;
+	if (reserved) {
+		if (!memcomp_entry_get(swp_offset(entry)))
+			return false;
+	} else {
+		if (folio_dup_swap(folio, page) < 0)
+			return false;
+	}
 
 	/*
 	 * arch_unmap_one() is expected to be a NOP on
@@ -2166,13 +2174,19 @@ static bool ttu_anon_swapbacked_folio(struct vm_area_struct *vma,
 	 * so we'll not check/care.
 	 */
 	if (arch_unmap_one(mm, vma, address, pteval) < 0) {
-		folio_put_swap(folio, page);
+		if (reserved)
+			memcomp_invalidate(swp_offset(entry));
+		else
+			folio_put_swap(folio, page);
 		return false;
 	}
 
 	/* See folio_try_share_anon_rmap(): clear PTE first. */
 	if (anon_exclusive && folio_try_share_anon_rmap_pte(folio, page)) {
-		folio_put_swap(folio, page);
+		if (reserved)
+			memcomp_invalidate(swp_offset(entry));
+		else
+			folio_put_swap(folio, page);
 		return false;
 	}
 
@@ -2188,21 +2202,29 @@ static bool ttu_anon_folio(struct vm_area_struct *vma, struct folio *folio,
 		struct page *page, unsigned long address, pte_t *ptep,
 		pte_t pteval, unsigned long nr_pages)
 {
+	bool reserved = folio_memcomp_reserved(folio);
+
 	/*
 	 * Store the swap location in the pte.
 	 * See handle_pte_fault() ...
 	 */
 	if (WARN_ON_ONCE(folio_test_swapbacked(folio) !=
-			 folio_test_swapcache(folio)))
+			 folio_test_swapcache(folio) && !reserved))
 		return false;
 
-	if (!folio_test_swapbacked(folio))
+	if (!folio_test_swapbacked(folio)) {
+		if (reserved &&
+		    !memcomp_entry_present(swp_offset(folio_page_swap_entry(folio, page))))
+			return false;
 		return ttu_anon_lazyfree_folio(vma, folio, nr_pages);
+	}
 
 	/* nr_pages > 1 not supported yet */
 	return ttu_anon_swapbacked_folio(vma, folio, page, address, ptep,
 					 pteval);
 }
+
+#include "memcomp_rmap.h"
 
 /*
  * @arg: enum ttu_flags will be passed to this argument
@@ -2297,6 +2319,20 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 
 		/* Unexpected PMD-mapped THP? */
 		VM_BUG_ON_FOLIO(!pvmw.pte, folio);
+
+#ifdef CONFIG_MEMCOMP
+		{
+			int mc_nr = memcomp_unmap_ptes(&pvmw, folio, vma, flags);
+
+			if (mc_nr < 0)
+				goto walk_abort;
+			if (mc_nr > 1) {
+				if (mc_nr == folio_nr_pages(folio))
+					goto walk_done;
+				continue;
+			}
+		}
+#endif
 
 		address = pvmw.address;
 		pteval = ptep_get(pvmw.pte);

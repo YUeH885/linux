@@ -17,6 +17,7 @@
 #include <linux/export.h>
 #include <linux/swap.h>
 #include <linux/leafops.h>
+#include <linux/memcomp.h>
 #include <linux/pagemap.h>
 #include <linux/buffer_head.h>
 #include <linux/mm_inline.h>
@@ -892,6 +893,7 @@ static int __migrate_folio(struct address_space *mapping, struct folio *dst,
 			   enum migrate_mode mode)
 {
 	int rc, expected_count = folio_expected_ref_count(src) + 1;
+	int memcomp_migrated;
 
 	/* Check whether src does not have extra refs before we do more work */
 	if (folio_ref_count(src) != expected_count)
@@ -901,9 +903,16 @@ static int __migrate_folio(struct address_space *mapping, struct folio *dst,
 	if (unlikely(rc))
 		return rc;
 
+	memcomp_migrated = memcomp_migrate_folio(dst, src);
+	if (memcomp_migrated < 0)
+		return memcomp_migrated;
+
 	rc = __folio_migrate_mapping(mapping, dst, src, expected_count);
-	if (rc)
+	if (rc) {
+		if (memcomp_migrated > 0)
+			memcomp_migrate_folio_rollback(dst, src);
 		return rc;
+	}
 
 	if (src_private)
 		folio_attach_private(dst, folio_detach_private(src));

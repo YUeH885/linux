@@ -61,6 +61,7 @@
 #include <linux/memcontrol.h>
 #include <linux/mmu_notifier.h>
 #include <linux/leafops.h>
+#include <linux/memcomp.h>
 #include <linux/elf.h>
 #include <linux/gfp.h>
 #include <linux/migrate.h>
@@ -989,6 +990,16 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 			set_pte_at(src_mm, addr, src_pte, pte);
 		}
 		rss[MM_SWAPENTS]++;
+	} else if (softleaf_is_memcomp(entry)) {
+		if (!memcomp_entry_get(swp_offset(entry)))
+			return -EBUSY;
+
+		/* Mark the memcomp entry as shared. */
+		if (pte_swp_exclusive(orig_pte)) {
+			pte = pte_swp_clear_exclusive(orig_pte);
+			set_pte_at(src_mm, addr, src_pte, pte);
+		}
+		rss[MM_SWAPENTS]++;
 	} else if (softleaf_is_migration(entry)) {
 		folio = softleaf_to_folio(entry);
 
@@ -1876,6 +1887,15 @@ static inline int zap_nonpresent_ptes(struct mmu_gather *tlb,
 		nr = swap_pte_batch(pte, max_nr, ptent);
 		rss[MM_SWAPENTS] -= nr;
 		swap_put_entries_direct(entry, nr);
+	} else if (softleaf_is_memcomp(entry)) {
+		if (!should_zap_cows(details))
+			return 1;
+
+		nr = memcomp_pte_batch(pte, max_nr);
+		if (!nr)
+			nr = 1;
+		rss[MM_SWAPENTS] -= nr;
+		memcomp_invalidate_nr(swp_offset(entry), nr);
 	} else if (softleaf_is_migration(entry)) {
 		struct folio *folio = softleaf_to_folio(entry);
 
@@ -5023,7 +5043,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 
 	entry = softleaf_from_pte(vmf->orig_pte);
 	if (unlikely(!softleaf_is_swap(entry))) {
-		if (softleaf_is_migration(entry)) {
+		if (softleaf_is_memcomp(entry)) {
+			if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+				vma_end_read(vma);
+				ret = VM_FAULT_RETRY;
+				goto out;
+			}
+			ret = memcomp_load(vmf, NULL);
+		} else if (softleaf_is_migration(entry)) {
 			migration_entry_wait(vma->vm_mm, vmf->pmd,
 					     vmf->address);
 		} else if (softleaf_is_device_exclusive(entry)) {

@@ -122,6 +122,44 @@ config ZSWAP_COMPRESSOR_DEFAULT
        default "zstd" if ZSWAP_COMPRESSOR_DEFAULT_ZSTD
        default ""
 
+config MEMCOMP
+	bool "Compress reclaimed pages in memory (memcomp)"
+	depends on MMU && 64BIT && CRYPTO && SWAP && ZRAM=n && !ZSWAP
+	select ZSMALLOC
+	select CRYPTO_ACOMP
+	select XXHASH
+	default n
+	help
+	  Enable direct in-memory compression for reclaimed anonymous and
+	  shmem/tmpfs pages.
+
+	  Pages are compressed into RAM and mapped through a special
+	  non-swap PTE entry type without requiring a swap block device.
+
+	  If unsure, say N.
+
+config MEMCOMP_DEFAULT_COMPRESSOR
+	string "Default memcomp compressor"
+	depends on MEMCOMP
+	default "zstd"
+	help
+	  The crypto compression algorithm memcomp uses unless
+	  memcomp.compressor= names another. If the selected algorithm is
+	  unavailable, memcomp waits up to 10 seconds from initialization
+	  for registration before trying zstd. Setup failures also fall back
+	  to zstd. Memcomp stays disabled if neither can be set up.
+
+config MEMCOMP_DEBUG_STATS
+	bool "Debug statistics for memcomp"
+	depends on MEMCOMP
+	default n
+	help
+	  Collect and export memcomp debug counters beyond the core
+	  stat and compressor attributes.
+
+	  These counters add hot-path accounting and are intended for
+	  diagnosis and tuning.  If unsure, say N.
+
 config ZSMALLOC
 	tristate
 

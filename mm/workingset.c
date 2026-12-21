@@ -13,6 +13,7 @@
 #include <linux/atomic.h>
 #include <linux/module.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/dax.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
@@ -389,7 +390,9 @@ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages)
  * Return: a shadow entry to be stored in @folio->mapping->i_pages in place
  * of the evicted @folio so that a later refault can be detected.
  */
-void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
+static void *workingset_eviction_common(struct folio *folio,
+					struct mem_cgroup *target_memcg,
+					bool expect_zero_ref)
 {
 	struct pglist_data *pgdat = folio_pgdat(folio);
 	int file = folio_is_file_lru(folio);
@@ -399,7 +402,7 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
 
 	/* Folio is fully exclusive and pins folio's memory cgroup pointer */
 	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
-	VM_BUG_ON_FOLIO(folio_ref_count(folio), folio);
+	VM_BUG_ON_FOLIO(expect_zero_ref && folio_ref_count(folio), folio);
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 
 	if (lru_gen_enabled())
@@ -414,6 +417,19 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
 	return pack_shadow(memcgid, pgdat, eviction,
 			   folio_test_workingset(folio), file);
 }
+
+void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
+{
+	return workingset_eviction_common(folio, target_memcg, true);
+}
+
+#ifdef CONFIG_MEMCOMP
+void *workingset_memcomp_eviction(struct folio *folio,
+				  struct mem_cgroup *target_memcg)
+{
+	return workingset_eviction_common(folio, target_memcg, false);
+}
+#endif
 
 /**
  * workingset_test_recent - tests if the shadow entry is for a folio that was
@@ -523,7 +539,8 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
 		workingset_size += lruvec_page_state(eviction_lruvec,
 						     NR_INACTIVE_FILE);
 	}
-	if (mem_cgroup_get_nr_swap_pages(eviction_memcg) > 0) {
+	if (mem_cgroup_get_nr_swap_pages(eviction_memcg) > 0 ||
+	    memcomp_available()) {
 		workingset_size += lruvec_page_state(eviction_lruvec,
 						     NR_ACTIVE_ANON);
 		if (file) {

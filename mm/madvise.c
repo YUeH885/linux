@@ -30,6 +30,7 @@
 #include <linux/pagewalk.h>
 #include <linux/swap.h>
 #include <linux/leafops.h>
+#include <linux/memcomp.h>
 #include <linux/shmem_fs.h>
 #include <linux/mmu_notifier.h>
 #include <linux/swap_ops.h>
@@ -733,7 +734,15 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 		if (!pte_present(ptent)) {
 			softleaf_t entry = softleaf_from_pte(ptent);
 
-			if (softleaf_is_swap(entry)) {
+			if (softleaf_is_memcomp(entry)) {
+				max_nr = (end - addr) / PAGE_SIZE;
+				nr = memcomp_pte_batch(pte, max_nr);
+				if (!nr)
+					nr = 1;
+				nr_swap -= nr;
+				memcomp_invalidate_nr(swp_offset(entry), nr);
+				clear_nonpresent_ptes(mm, addr, pte, nr);
+			} else if (softleaf_is_swap(entry)) {
 				max_nr = (end - addr) / PAGE_SIZE;
 				nr = swap_pte_batch(pte, max_nr, ptent);
 				nr_swap -= nr;

@@ -83,6 +83,9 @@ static struct vfsmount *shm_mnt __ro_after_init;
 #include <linux/uuid.h>
 #include <linux/quotaops.h>
 #include <linux/rcupdate_wait.h>
+#ifdef CONFIG_MEMCOMP
+#include <linux/memcomp.h>
+#endif
 
 #include <linux/uaccess.h>
 
@@ -1193,13 +1196,35 @@ static void shmem_delete_from_page_cache(struct folio *folio, void *radswap)
 	struct address_space *mapping = folio->mapping;
 	long nr = folio_nr_pages(folio);
 	int error;
+#ifdef CONFIG_MEMCOMP
+	struct memcomp_ref mc_ref = { };
+	swp_entry_t mc_entry = radix_to_swp_entry(radswap);
+
+	/*
+	 * Pin before replacing XA: a truncate may remove its new cache owner
+	 * immediately after unlock, before workingset publication below.
+	 */
+	if (is_memcomp_entry(mc_entry) && swp_offset(mc_entry))
+		BUG_ON(!memcomp_load_folio_pin(swp_offset(mc_entry), &mc_ref));
+#endif
 
 	xa_lock_irq(&mapping->i_pages);
 	error = shmem_replace_entry(mapping, folio->index, folio, radswap);
+#ifdef CONFIG_MEMCOMP
+	if (!error && is_memcomp_entry(mc_entry) && !swp_offset(mc_entry))
+		memcomp_publish_cache_zero();
+#endif
 	folio->mapping = NULL;
 	mapping->nrpages -= nr;
 	shmem_update_stats(folio, -nr);
 	xa_unlock_irq(&mapping->i_pages);
+#ifdef CONFIG_MEMCOMP
+	if (mc_ref.slot) {
+		if (!error)
+			memcomp_publish_cache_eviction(folio, &mc_ref);
+		memcomp_load_folio_abort(&mc_ref);
+	}
+#endif
 	folio_put_refs(folio, nr);
 	BUG_ON(error);
 }
@@ -1230,9 +1255,14 @@ static bool shmem_free_swap(struct address_space *mapping,
 	xas_unlock_irq(&xas);
 
 	/* A swapin-error marker holds no swap slot, so just drop it. */
-	if (nr_pages && softleaf_is_swap(swp)) {
-		swap_put_entries_direct(swp, nr_pages);
-		*nr_swaps_freed += nr_pages;
+	if (nr_pages) {
+		if (softleaf_is_memcomp(swp)) {
+			memcomp_invalidate_cache(swp_offset(swp));
+			*nr_swaps_freed += 1;
+		} else if (softleaf_is_swap(swp)) {
+			swap_put_entries_direct(swp, nr_pages);
+			*nr_swaps_freed += nr_pages;
+		}
 	}
 
 	return nr_pages;
@@ -1257,8 +1287,21 @@ unsigned long shmem_partial_swap_usage(struct address_space *mapping,
 	xas_for_each(&xas, folio, max) {
 		if (xas_retry(&xas, folio))
 			continue;
-		if (xa_is_value(folio))
+		if (xa_is_value(folio)) {
+#ifdef CONFIG_MEMCOMP
+			swp_entry_t entry = radix_to_swp_entry(folio);
+
+			if (is_memcomp_entry(entry)) {
+				if (memcomp_entry_stat(swp_offset(entry),
+						       NULL, NULL))
+					swapped += 1;
+			} else {
+				swapped += 1UL << xas_get_order(&xas);
+			}
+#else
 			swapped += 1 << xas_get_order(&xas);
+#endif
+		}
 		if (xas.xa_index == max)
 			break;
 		if (need_resched()) {
@@ -1727,6 +1770,10 @@ static unsigned int shmem_find_swap_entries(struct address_space *mapping,
 			continue;
 
 		entry = radix_to_swp_entry(folio);
+#ifdef CONFIG_MEMCOMP
+		if (is_memcomp_entry(entry))
+			continue;
+#endif
 		/*
 		 * swapin error entries can be found in the mapping. But they're
 		 * deliberately ignored here as we've done everything we can do.
@@ -1873,14 +1920,54 @@ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
 	struct shmem_inode_info *info = SHMEM_I(inode);
 	struct shmem_sb_info *sbinfo = SHMEM_SB(inode->i_sb);
 	pgoff_t index;
+#ifdef CONFIG_MEMCOMP
+	unsigned long mc_token;
+	bool memcomp_attempted = false;
+#endif
 	int nr_pages, ret;
 	bool split = false;
 
 	if ((info->flags & SHMEM_F_LOCKED) || sbinfo->noswap)
 		goto redirty;
 
+#ifdef CONFIG_MEMCOMP
+	if (memcomp_available() && !folio_test_large(folio) &&
+	    folio_test_uptodate(folio)) {
+		memcomp_count_initial_compress();
+		goto try_memcomp;
+	}
+	goto try_swap;
+
+try_memcomp:
+	memcomp_attempted = true;
+	if (!folio_test_large(folio) && memcomp_store_cache(folio, &mc_token)) {
+		swp_entry_t mc_entry = make_memcomp_entry(mc_token);
+		bool first_swapped = shmem_recalc_inode(inode, 0, 1);
+
+		if (first_swapped) {
+			spin_lock(&shmem_swaplist_lock);
+			if (list_empty(&info->swaplist))
+				list_add(&info->swaplist, &shmem_swaplist);
+			spin_unlock(&shmem_swaplist_lock);
+		}
+		shmem_delete_from_page_cache(folio,
+					     swp_to_radix_entry(mc_entry));
+		if (folio_test_dirty(folio))
+			folio_clear_dirty(folio);
+		folio->swap = mc_entry;
+		folio_unlock(folio);
+		return 0;
+	}
+
+try_swap:
+	if (!total_swap_pages && (!memcomp_available() || memcomp_attempted))
+		goto redirty;
+	if (total_swap_pages && memcomp_attempted)
+		memcomp_count_normal_swap_fallback();
+#else
 	if (!total_swap_pages)
 		goto redirty;
+#endif
 
 	/*
 	 * If CONFIG_THP_SWAP is not enabled, the large folio should be
@@ -1894,7 +1981,8 @@ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
 		index = shmem_fallocend(inode,
 			DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE));
 		if ((index > folio->index && index < folio_next_index(folio)) ||
-		    !IS_ENABLED(CONFIG_THP_SWAP))
+		    !IS_ENABLED(CONFIG_THP_SWAP) ||
+		    (memcomp_available() && !total_swap_pages))
 			split = true;
 	}
 
@@ -1953,6 +2041,16 @@ try_split:
 		flush_dcache_folio(folio);
 		folio_mark_uptodate(folio);
 	}
+
+#ifdef CONFIG_MEMCOMP
+	if (!memcomp_attempted && memcomp_available() &&
+	    !folio_test_large(folio)) {
+		memcomp_count_initial_compress();
+		goto try_memcomp;
+	}
+	if (!total_swap_pages)
+		goto redirty;
+#endif
 
 	ret = folio_alloc_swap(folio);
 	if (!ret) {
@@ -2547,6 +2645,84 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 
 	if (softleaf_is_poison_marker(index_entry))
 		return -EIO;
+
+#ifdef CONFIG_MEMCOMP
+	if (softleaf_is_memcomp(index_entry)) {
+		struct memcomp_ref mc_ref = { };
+		unsigned long token = swp_offset(swap);
+
+		if (shmem_confirm_swap(mapping, index, swap) < 0)
+			return -EEXIST;
+		/* Keep the source identity stable across allocation and charge. */
+		if (token && !memcomp_load_folio_pin(token, &mc_ref))
+			return -EEXIST;
+		error = shmem_inode_acct_blocks(inode, 1);
+		if (error) {
+			error = -ENOSPC;
+			goto mc_put;
+		}
+		folio = shmem_alloc_folio(gfp, 0, info, index);
+		if (!folio) {
+			error = -ENOMEM;
+			goto mc_unacct;
+		}
+		__folio_set_locked(folio);
+		__folio_set_swapbacked(folio);
+		nr_pages = folio_nr_pages(folio);
+
+		error = token ?
+			memcomp_charge_folio(&mc_ref, folio, fault_mm,
+					     gfp & GFP_RECLAIM_MASK) :
+			mem_cgroup_charge(folio, fault_mm, gfp & GFP_RECLAIM_MASK);
+		if (error)
+			goto mc_folio;
+		if (shmem_confirm_swap(mapping, index, swap) < 0) {
+			error = -EEXIST;
+			goto mc_folio;
+		}
+
+		error = token ? memcomp_load_folio(&mc_ref, folio) :
+			memcomp_load_folio_zero(folio);
+		if (error) {
+			if (error == -EAGAIN ||
+			    shmem_confirm_swap(mapping, index, swap) < 0)
+				error = -EEXIST;
+			goto mc_folio;
+		}
+		/* Token0 is a fresh zero page, not a nonresident user load. */
+		if (token && fault_type) {
+			*fault_type |= VM_FAULT_MAJOR;
+			count_vm_event(PGMAJFAULT);
+			count_memcg_event_mm(fault_mm, PGMAJFAULT);
+		}
+
+		error = shmem_add_to_page_cache(folio, mapping, index,
+						swp_to_radix_entry(swap), gfp);
+		if (error)
+			goto mc_folio;
+
+		shmem_recalc_inode(inode, 1, -1);
+		if (sgp == SGP_WRITE)
+			folio_mark_accessed(folio);
+		folio_mark_dirty(folio);
+		if (token)
+			memcomp_load_folio_commit(&mc_ref);
+		else
+			memcomp_invalidate_cache(0);
+		folio_add_lru(folio);
+		*foliop = folio;
+		return 0;
+
+mc_folio:
+		folio_unlock(folio);
+		folio_put(folio);
+mc_unacct:
+		shmem_inode_unacct_blocks(inode, 1);
+mc_put:
+		memcomp_load_folio_abort(&mc_ref);
+		return error;
+	}
+#endif
 
 	si = get_swap_device(index_entry);
 	order = shmem_confirm_swap(mapping, index, index_entry);

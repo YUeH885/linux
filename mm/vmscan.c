@@ -59,6 +59,9 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#ifdef CONFIG_MEMCOMP
+#include <linux/memcomp.h>
+#endif
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -180,6 +183,62 @@ struct scan_control {
 	/* for recording the reclaimed slab by now */
 	struct reclaim_state reclaim_state;
 };
+
+#ifdef CONFIG_MEMCOMP
+
+static bool memcomp_fresh_reservation(struct folio *folio)
+{
+	return memcomp_reserve_eligible(folio) &&
+	       !folio_memcomp_reserved(folio);
+}
+
+static bool
+memcomp_precheck_fresh_ctx(struct folio *folio, unsigned int nr_pages,
+			   enum memcomp_reclaim_source source)
+{
+	if (!memcomp_fresh_reservation(folio))
+		return true;
+
+	return memcomp_reclaim_ctx_precheck(nr_pages, source);
+}
+
+static void memcomp_count_unmap_fail(unsigned int nr_pages)
+{
+	memcomp_count_anon_fail(MEMCOMP_ANON_UNMAP_FAIL, nr_pages);
+}
+
+static void memcomp_count_finish_fail(unsigned int nr_pages)
+{
+	memcomp_count_anon_fail(MEMCOMP_ANON_FINISH_FAIL, nr_pages);
+}
+
+static void memcomp_count_incompressible_skip(unsigned int nr_pages)
+{
+	memcomp_count_anon_fail(MEMCOMP_ANON_INCOMPRESSIBLE_SKIP,
+				nr_pages);
+}
+
+static void memcomp_finish_fail(struct folio *folio,
+				unsigned int nr_pages)
+{
+	memcomp_count_finish_fail(nr_pages);
+	memcomp_invalidate_folio(folio);
+}
+
+static bool
+memcomp_swap_permitted(bool may_swap, unsigned long nr_swap,
+		       gfp_t gfp_mask)
+{
+	return may_swap && nr_swap && (gfp_mask & __GFP_IO);
+}
+
+/* A memcomp fallback must obey the same reclaim permission as swap. */
+static bool memcomp_can_swap(struct scan_control *sc)
+{
+	return memcomp_swap_permitted(sc->may_swap, total_swap_pages,
+				      sc->gfp_mask);
+}
+#endif
 
 #ifdef ARCH_HAS_PREFETCHW
 static inline void prefetchw_prev_lru_folio(struct folio *folio,
@@ -412,6 +471,10 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
 					  int nid,
 					  struct scan_control *sc)
 {
+#ifdef CONFIG_MEMCOMP
+	if (memcomp_available())
+		return true;
+#endif
 	if (memcg == NULL) {
 		/*
 		 * For non-memcg reclaim, is there space in any swap device?
@@ -1181,9 +1244,17 @@ retry:
 	while (!list_empty(folio_list)) {
 		struct address_space *mapping;
 		struct folio *folio;
+#ifdef CONFIG_MEMCOMP
+		struct memcomp_reclaim_ctx *memcomp_ctx = NULL;
+		enum memcomp_reclaim_source memcomp_source;
+#endif
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
 		unsigned int nr_pages;
+#ifdef CONFIG_MEMCOMP
+		bool memcomp_reserved = false;
+		bool memcomp_stored = false;
+#endif
 
 		cond_resched();
 
@@ -1361,63 +1432,143 @@ retry:
 		 * Try to allocate it some swap space here.
 		 * Lazyfree folio could be freed directly
 		 */
-		if (folio_test_anon(folio) && folio_test_swapbacked(folio) &&
-				!folio_test_swapcache(folio)) {
-			int ret;
-
-			if (!(sc->gfp_mask & __GFP_IO))
-				goto keep_locked;
-			if (folio_maybe_dma_pinned(folio))
-				goto keep_locked;
-			if (folio_test_large(folio)) {
-				/* cannot split folio, skip it */
-				if (folio_expected_ref_count(folio) !=
-				    folio_ref_count(folio) - 1)
-					goto activate_locked;
-				/*
-				 * Split partially mapped folios right away.
-				 * We can free the unmapped pages without IO.
-				 */
-				if (data_race(!list_empty(&folio->_deferred_list) &&
-				    folio_test_partially_mapped(folio)) &&
-				    split_folio_to_list(folio, folio_list))
-					goto activate_locked;
-			}
-			ret = folio_alloc_swap(folio);
-			if (ret) {
-				int __maybe_unused order = folio_order(folio);
-
-				if (!folio_test_large(folio))
-					goto activate_locked_split;
-				if (ret != -E2BIG)
-					goto activate_locked;
-				/* Fallback to swap normal pages */
-				if (split_folio_to_list(folio, folio_list))
-					goto activate_locked;
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-				if (nr_pages >= HPAGE_PMD_NR) {
-					count_memcg_folio_events(folio,
-						THP_SWPOUT_FALLBACK, 1);
-					count_vm_event(THP_SWPOUT_FALLBACK);
-				}
+		if (folio_test_anon(folio) && folio_test_swapbacked(folio)) {
+#ifdef CONFIG_MEMCOMP
+			/* New dirty contents must get another compression attempt. */
+			if (memcomp_available() && folio_test_swapcache(folio) &&
+			    !folio_test_writeback(folio) && memcomp_folio_dirty(folio))
+				folio_free_swap(folio);
 #endif
-				count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-				if (folio_alloc_swap(folio))
-					goto activate_locked_split;
+			if (!folio_test_swapcache(folio)) {
+				int ret;
+#ifdef CONFIG_MEMCOMP
+				bool memcomp_attempted = false;
+				bool swap_attempted = false;
+
+				if (memcomp_available()) {
+					memcomp_count_initial_compress();
+					goto memcomp_try;
+				}
+				if (!memcomp_can_swap(sc))
+					goto keep_locked;
+				goto swap_try;
+
+memcomp_try:
+				memcomp_attempted = true;
+				if (nr_pages > 1 && !folio_test_large(folio)) {
+					sc->nr_scanned -= nr_pages - 1;
+					nr_pages = 1;
+				}
+				if (folio_maybe_dma_pinned(folio))
+					goto keep_locked;
+				if (memcomp_folio_incompressible(folio)) {
+					memcomp_count_incompressible_skip(nr_pages);
+					goto memcomp_fallback_swap;
+				}
+				if (folio_test_large(folio)) {
+					if (folio_expected_ref_count(folio) !=
+					    folio_ref_count(folio) - 1)
+						goto activate_locked;
+					if (data_race(!list_empty(&folio->_deferred_list) &&
+						      folio_test_partially_mapped(folio)) &&
+					    split_folio_to_list(folio, folio_list))
+						goto activate_locked;
+					if (nr_pages > 1 && !folio_test_large(folio)) {
+						sc->nr_scanned -= nr_pages - 1;
+						nr_pages = 1;
+					}
+				}
+				memcomp_source = current_is_kswapd() ?
+					MEMCOMP_RECLAIM_KSWAPD :
+					MEMCOMP_RECLAIM_DIRECT;
+				if (!memcomp_precheck_fresh_ctx(folio, nr_pages,
+								memcomp_source))
+					goto memcomp_fallback_swap;
+				if (!memcomp_reserve(folio))
+					goto memcomp_fallback_swap;
+				memcomp_reserved = true;
+				memcomp_ctx = memcomp_reclaim_ctx_get(nr_pages,
+								      memcomp_source);
+				if (!memcomp_ctx) {
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+					goto memcomp_fallback_swap;
+				}
+				goto anon_backing_ready;
+
+memcomp_fallback_swap:
+				if (WARN_ON_ONCE(folio_memcomp_reserved(folio)))
+					goto activate_locked;
+				if (!swap_attempted && memcomp_can_swap(sc)) {
+					memcomp_count_normal_swap_fallback();
+					goto swap_try;
+				}
+				goto activate_locked;
+
+swap_try:
+				swap_attempted = true;
+				if (!memcomp_can_swap(sc))
+					goto keep_locked;
+				if (get_nr_swap_pages() <= 0 &&
+				    memcomp_available() && !memcomp_attempted) {
+					memcomp_count_initial_compress();
+					goto memcomp_try;
+				}
+#else
+				if (!(sc->gfp_mask & __GFP_IO))
+					goto keep_locked;
+#endif
+				if (folio_maybe_dma_pinned(folio))
+					goto keep_locked;
+				if (folio_test_large(folio)) {
+					/* cannot split folio, skip it */
+					if (folio_expected_ref_count(folio) !=
+					    folio_ref_count(folio) - 1)
+						goto activate_locked;
+					/*
+					 * Split partially mapped folios right away.
+					 * We can free the unmapped pages without IO.
+					 */
+					if (data_race(!list_empty(&folio->_deferred_list) &&
+					    folio_test_partially_mapped(folio)) &&
+					    split_folio_to_list(folio, folio_list))
+						goto activate_locked;
+				}
+				ret = folio_alloc_swap(folio);
+				if (ret) {
+					int __maybe_unused order = folio_order(folio);
+
+#ifdef CONFIG_MEMCOMP
+					if (!memcomp_attempted &&
+					    memcomp_available()) {
+						memcomp_count_initial_compress();
+						goto memcomp_try;
+					}
+#endif
+					if (!folio_test_large(folio))
+						goto activate_locked_split;
+					if (ret != -E2BIG)
+						goto activate_locked;
+					/* Fallback to swap normal pages */
+					if (split_folio_to_list(folio, folio_list))
+						goto activate_locked;
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+					if (nr_pages >= HPAGE_PMD_NR) {
+						count_memcg_folio_events(folio,
+							THP_SWPOUT_FALLBACK, 1);
+						count_vm_event(THP_SWPOUT_FALLBACK);
+					}
+#endif
+					count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
+					if (folio_alloc_swap(folio))
+						goto activate_locked_split;
+				}
+				folio_mark_dirty(folio);
+#ifdef CONFIG_MEMCOMP
+anon_backing_ready:
+				;
+#endif
 			}
-			/*
-			 * Normally the folio will be dirtied in unmap because
-			 * its pte should be dirty. A special case is MADV_FREE
-			 * page. The page's pte could have dirty bit cleared but
-			 * the folio's SwapBacked flag is still set because
-			 * clearing the dirty bit and SwapBacked flag has no
-			 * lock protected. For such folio, unmap will not set
-			 * dirty bit for it, so folio reclaim will not write the
-			 * folio out. This can cause data corruption when the
-			 * folio is swapped in later. Always setting the dirty
-			 * flag for the folio solves the problem.
-			 */
-			folio_mark_dirty(folio);
 		}
 
 		/*
@@ -1467,9 +1618,66 @@ retry:
 				if (!was_swapbacked &&
 				    folio_test_swapbacked(folio))
 					stat->nr_lazyfree_fail += nr_pages;
+#ifdef CONFIG_MEMCOMP
+				if (memcomp_reserved) {
+					memcomp_count_unmap_fail(nr_pages);
+					memcomp_reclaim_ctx_put(memcomp_ctx);
+					memcomp_ctx = NULL;
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+				}
+#endif
 				goto activate_locked;
 			}
+#ifdef CONFIG_MEMCOMP
+			if (memcomp_reserved) {
+				try_to_unmap_flush();
+				if (folio_mapped(folio)) {
+					memcomp_count_unmap_fail(nr_pages);
+					memcomp_reclaim_ctx_put(memcomp_ctx);
+					memcomp_ctx = NULL;
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+					goto activate_locked;
+				}
+				if (!memcomp_store_after_unmap(folio,
+							       &memcomp_ctx)) {
+					memcomp_rollback_folio(folio);
+					memcomp_reserved = false;
+					goto activate_locked;
+				}
+				memcomp_stored = true;
+				if (folio_test_dirty(folio))
+					folio_clear_dirty(folio);
+				memcomp_reserved = false;
+			}
+#endif
 		}
+#ifdef CONFIG_MEMCOMP
+		if (memcomp_reserved && !memcomp_stored &&
+		    !folio_mapped(folio)) {
+			try_to_unmap_flush();
+			if (folio_mapped(folio)) {
+				memcomp_count_unmap_fail(nr_pages);
+				memcomp_reclaim_ctx_put(memcomp_ctx);
+				memcomp_ctx = NULL;
+				memcomp_rollback_folio(folio);
+				memcomp_reserved = false;
+				goto activate_locked;
+			}
+			if (!memcomp_store_after_unmap(folio, &memcomp_ctx)) {
+				memcomp_rollback_folio(folio);
+				memcomp_reserved = false;
+				goto activate_locked;
+			}
+			memcomp_stored = true;
+		}
+		if (memcomp_reserved) {
+			if (folio_test_dirty(folio))
+				folio_clear_dirty(folio);
+			memcomp_reserved = false;
+		}
+#endif
 
 		/*
 		 * Folio is unmapped now so it cannot be newly pinned anymore.
@@ -1602,8 +1810,16 @@ retry:
 			count_vm_events(PGLAZYFREED, nr_pages);
 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
+#ifdef CONFIG_MEMCOMP
+							 sc->target_mem_cgroup)) {
+			if (mapping || !memcomp_release_folio_reclaim(folio,
+							sc->target_mem_cgroup))
+				goto keep_locked;
+		}
+#else
 							 sc->target_mem_cgroup))
 			goto keep_locked;
+#endif
 
 		folio_unlock(folio);
 free_it:
@@ -1631,6 +1847,10 @@ activate_locked_split:
 			nr_pages = 1;
 		}
 activate_locked:
+#ifdef CONFIG_MEMCOMP
+		memcomp_reclaim_ctx_put(memcomp_ctx);
+		memcomp_ctx = NULL;
+#endif
 		/* Not a candidate for swapping, so reclaim swap space. */
 		if (folio_test_swapcache(folio) &&
 		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
@@ -1643,8 +1863,19 @@ activate_locked:
 			count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
 		}
 keep_locked:
+#ifdef CONFIG_MEMCOMP
+		memcomp_reclaim_ctx_put(memcomp_ctx);
+		memcomp_ctx = NULL;
+		if (memcomp_stored) {
+			memcomp_finish_fail(folio, nr_pages);
+			memcomp_stored = false;
+		}
+#endif
 		folio_unlock(folio);
 keep:
+#ifdef CONFIG_MEMCOMP
+		VM_WARN_ON_ONCE_FOLIO(memcomp_stored, folio);
+#endif
 		list_add(&folio->lru, &ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
@@ -2696,8 +2927,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 		goto out;
 	}
 
-	/* If we have no swap space, do not bother scanning anon folios. */
+	/* If we have no swap/memcomp backing, do not scan anon folios. */
+#ifdef CONFIG_MEMCOMP
+	if ((!sc->may_swap && !memcomp_available()) ||
+	    !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
+#else
 	if (!sc->may_swap || !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
+#endif
 		scan_balance = SCAN_FILE;
 		goto out;
 	}
@@ -2805,6 +3041,11 @@ static bool can_age_anon_pages(struct lruvec *lruvec,
 	if (total_swap_pages > 0)
 		return true;
 
+#ifdef CONFIG_MEMCOMP
+	if (memcomp_available())
+		return true;
+#endif
+
 	/* Also valuable if anon pages can be demoted: */
 	return can_demote(lruvec_pgdat(lruvec)->node_id, sc,
 			  lruvec_memcg(lruvec));
@@ -2891,11 +3132,21 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	if (swappiness == SWAPPINESS_ANON_ONLY)
 		return swappiness;
 
+#ifdef CONFIG_MEMCOMP
+	if (!sc->may_swap && !memcomp_available())
+#else
 	if (!sc->may_swap)
+#endif
 		return 0;
 
+#ifdef CONFIG_MEMCOMP
+	if (!memcomp_available() &&
+	    !can_demote(pgdat->node_id, sc, memcg) &&
+	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
+#else
 	if (!can_demote(pgdat->node_id, sc, memcg) &&
 	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
+#endif
 		return 0;
 
 	return swappiness;

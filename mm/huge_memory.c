@@ -18,6 +18,9 @@
 #include <linux/shrinker.h>
 #include <linux/mm_inline.h>
 #include <linux/swapops.h>
+#ifdef CONFIG_MEMCOMP
+#include <linux/memcomp.h>
+#endif
 #include <linux/backing-dev.h>
 #include <linux/dax.h>
 #include <linux/mm_types.h>
@@ -4092,6 +4095,14 @@ int folio_check_splittable(struct folio *folio, unsigned int new_order,
 	if (folio_test_writeback(folio))
 		return -EBUSY;
 
+#ifdef CONFIG_MEMCOMP
+	if (is_anon && folio_test_swapbacked(folio) &&
+	    !is_swapcache && folio_memcomp_reserved(folio)) {
+		memcomp_count_split_refused(folio);
+		return -EBUSY;
+	}
+#endif
+
 	/*
 	 * A non-anon swapcache folio that still has a mapping can only be a
 	 * shmem folio under SWAP IO, it's removed from either swap cache or
@@ -4740,6 +4751,31 @@ void deferred_split_folio(struct folio *folio, bool partially_mapped)
 		VM_WARN_ON_FOLIO(folio_test_partially_mapped(folio), folio);
 	}
 	__list_lru_add(&deferred_split_lru, lru, &folio->_deferred_list, nid, memcg);
+	list_lru_unlock_irqrestore(lru, &flags);
+	rcu_read_unlock();
+}
+
+void deferred_split_folio_remapped(struct folio *folio)
+{
+	struct list_lru_one *lru;
+	struct mem_cgroup *memcg;
+	unsigned long flags;
+	int nid;
+
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+	if (!folio_test_partially_mapped(folio))
+		return;
+
+	nid = folio_nid(folio);
+	rcu_read_lock();
+	memcg = folio_memcg(folio);
+	lru = list_lru_lock_irqsave(&deferred_split_lru, nid, &memcg, &flags);
+	if (folio_test_partially_mapped(folio) &&
+	    folio_nr_pages_mapped(folio) == folio_nr_pages(folio)) {
+		folio_clear_partially_mapped(folio);
+		mod_mthp_stat(folio_order(folio),
+			      MTHP_STAT_NR_ANON_PARTIALLY_MAPPED, -1);
+	}
 	list_lru_unlock_irqrestore(lru, &flags);
 	rcu_read_unlock();
 }

@@ -41,6 +41,7 @@
 #include <linux/completion.h>
 #include <linux/suspend.h>
 #include <linux/zswap.h>
+#include <linux/memcomp.h>
 #include <linux/plist.h>
 
 #include <asm/tlbflush.h>
@@ -2205,6 +2206,11 @@ void swap_put_entries_direct(swp_entry_t entry, int nr)
 	const unsigned long end_offset = start_offset + nr;
 	unsigned long offset, cluster_end;
 	struct swap_info_struct *si;
+
+	if (softleaf_is_memcomp(entry)) {
+		memcomp_invalidate_nr(start_offset, nr);
+		return;
+	}
 
 	si = get_swap_device(entry);
 	if (WARN_ON_ONCE(IS_ERR_OR_NULL(si)))

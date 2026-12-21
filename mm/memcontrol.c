@@ -4179,6 +4179,65 @@ struct mem_cgroup *mem_cgroup_from_private_id(unsigned short id)
 	return memcg;
 }
 
+#ifdef CONFIG_MEMCOMP
+int mem_cgroup_memcomp_id_get_checked(struct folio *folio, unsigned short *id)
+{
+	struct mem_cgroup *memcg;
+	struct obj_cgroup *objcg;
+	int ret = 0;
+
+	*id = 0;
+	if (mem_cgroup_disabled())
+		return 0;
+
+	rcu_read_lock();
+	memcg = folio_memcg(folio);
+	if (!memcg)
+		memcg = root_mem_cgroup;
+	objcg = memcg->private_id_objcg;
+	if (objcg && refcount_inc_not_zero(&objcg->private_id_ref)) {
+		*id = mem_cgroup_private_id(memcg);
+	} else if (css_tryget_online(&memcg->css)) {
+		css_put(&memcg->css);
+		ret = -EAGAIN;
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
+bool mem_cgroup_memcomp_id_get_ref(unsigned short id)
+{
+	struct obj_cgroup *objcg;
+	bool got = false;
+
+	if (!id)
+		return true;
+	if (mem_cgroup_disabled())
+		return false;
+
+	rcu_read_lock();
+	objcg = obj_cgroup_from_private_id(id);
+	if (objcg)
+		got = refcount_inc_not_zero(&objcg->private_id_ref);
+	rcu_read_unlock();
+	return got;
+}
+
+void mem_cgroup_memcomp_id_put(unsigned short id)
+{
+	struct obj_cgroup *objcg;
+
+	if (!id || mem_cgroup_disabled())
+		return;
+
+	rcu_read_lock();
+	objcg = obj_cgroup_from_private_id(id);
+	if (!WARN_ON_ONCE(!objcg))
+		__mem_cgroup_private_id_put(objcg, id, 1);
+	rcu_read_unlock();
+}
+#endif
+
 struct mem_cgroup *mem_cgroup_get_from_id(u64 id)
 {
 	struct cgroup *cgrp;

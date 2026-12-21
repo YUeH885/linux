@@ -289,6 +289,9 @@ static int hmm_vma_handle_pte(struct mm_walk *walk, unsigned long addr,
 		if (softleaf_is_swap(entry))
 			goto fault;
 
+		if (softleaf_is_memcomp(entry))
+			goto fault;
+
 		if (softleaf_is_device_private(entry))
 			goto fault;
 

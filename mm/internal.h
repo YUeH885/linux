@@ -19,11 +19,82 @@
 #include <linux/swap.h>
 #include <linux/leafops.h>
 #include <linux/tracepoint-defs.h>
+#ifdef CONFIG_MEMCOMP
+#include <linux/xxhash.h>
+#endif
 
 /* Internal core VMA manipulation functions. */
 #include "vma.h"
 
 struct folio_batch;
+
+#ifdef CONFIG_MEMCOMP
+unsigned int memcomp_pte_batch(pte_t *start_pte, unsigned int max_nr);
+#else
+static inline unsigned int memcomp_pte_batch(pte_t *start_pte,
+					     unsigned int max_nr)
+{
+	return 0;
+}
+#endif
+
+#define MEMCOMP_INCOMPRESSIBLE	BIT_ULL(32)
+
+static inline bool memcomp_entry_is_mark(swp_entry_t entry)
+{
+	return is_memcomp_entry(entry) &&
+	       (swp_offset(entry) & MEMCOMP_INCOMPRESSIBLE);
+}
+
+/* Whether folio->swap names a span reclaim holds for the anonymous @folio. */
+static inline bool folio_memcomp_reserved(struct folio *folio)
+{
+	return is_memcomp_entry(folio->swap) &&
+	       !memcomp_entry_is_mark(folio->swap);
+}
+
+/* Not a file folio's private, which may look like a mark. */
+static inline bool folio_test_incompressible(struct folio *folio)
+{
+	return folio_test_anon(folio) &&
+	       memcomp_entry_is_mark(folio->swap);
+}
+
+/* @folio is locked and holds no reservation. */
+static inline void folio_set_incompressible(struct folio *folio, u32 hash)
+{
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_anon(folio) ||
+			      folio_test_swapcache(folio), folio);
+	folio->swap = make_memcomp_entry(MEMCOMP_INCOMPRESSIBLE | hash);
+}
+
+#ifdef CONFIG_MEMCOMP
+static inline u32 memcomp_folio_hash(struct folio *folio)
+{
+	void *src = kmap_local_folio(folio, 0);
+	u32 hash;
+
+	hash = xxh64(src, folio_size(folio), 0);
+	kunmap_local(src);
+	return hash;
+}
+#else
+static inline u32 memcomp_folio_hash(struct folio *folio)
+{
+	return 0;
+}
+#endif
+
+static inline u32 folio_incompressible_hash(struct folio *folio)
+{
+	return (u32)swp_offset(folio->swap);
+}
+
+static inline void folio_clear_incompressible(struct folio *folio)
+{
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_incompressible(folio), folio);
+	folio->swap.val = 0;
+}
 
 int __copy_remote_mm_str(struct mm_struct *mm, unsigned long addr,
 		void *buf, int len, unsigned int gup_flags);
@@ -34,6 +105,10 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
 void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages);
 void *workingset_eviction(struct folio *folio,
 			  struct mem_cgroup *target_memcg);
+#ifdef CONFIG_MEMCOMP
+void *workingset_memcomp_eviction(struct folio *folio,
+				  struct mem_cgroup *target_memcg);
+#endif
 void workingset_refault(struct folio *folio, void *shadow);
 void workingset_activation(struct folio *folio);
 
@@ -796,6 +871,14 @@ static inline bool folio_unqueue_deferred_split(struct folio *folio)
 
 	return __folio_unqueue_deferred_split(folio);
 }
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+void deferred_split_folio_remapped(struct folio *folio);
+#else
+static inline void deferred_split_folio_remapped(struct folio *folio)
+{
+}
+#endif
 
 static inline struct folio *page_rmappable_folio(struct page *page)
 {

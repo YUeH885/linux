@@ -13,6 +13,7 @@
 #include <linux/mempolicy.h>
 #include <linux/rmap.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/sched/mm.h>
 #include <linux/leafops.h>
 #include <linux/mmu_notifier.h>
@@ -980,7 +981,21 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
 	} else {
 		const softleaf_t entry = softleaf_from_pte(ptent);
 
-		if (softleaf_is_swap(entry)) {
+		if (softleaf_is_memcomp(entry)) {
+			int mapcount = 0;
+
+			mss->swap += PAGE_SIZE;
+			if (memcomp_entry_stat(swp_offset(entry), NULL,
+					       &mapcount) &&
+			    mapcount >= 2) {
+				u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
+
+				do_div(pss_delta, mapcount);
+				mss->swap_pss += pss_delta;
+			} else {
+				mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
+			}
+		} else if (softleaf_is_swap(entry)) {
 			int mapcount;
 
 			mss->swap += PAGE_SIZE;

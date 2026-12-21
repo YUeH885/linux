@@ -687,6 +687,11 @@ int mem_cgroup_charge_hugetlb(struct folio *folio, struct mm_struct *mm,
 
 int mem_cgroup_swapin_charge_folio(struct folio *folio, unsigned short id,
 				   struct mm_struct *mm, gfp_t gfp);
+#ifdef CONFIG_MEMCOMP
+int mem_cgroup_memcomp_id_get_checked(struct folio *folio, unsigned short *id);
+bool mem_cgroup_memcomp_id_get_ref(unsigned short id);
+void mem_cgroup_memcomp_id_put(unsigned short id);
+#endif
 
 void __mem_cgroup_uncharge(struct folio *folio);
 
@@ -1202,6 +1207,23 @@ static inline int mem_cgroup_swapin_charge_folio(struct folio *folio,
 {
 	return 0;
 }
+#ifdef CONFIG_MEMCOMP
+static inline int mem_cgroup_memcomp_id_get_checked(struct folio *folio,
+						    unsigned short *id)
+{
+	*id = 0;
+	return 0;
+}
+
+static inline bool mem_cgroup_memcomp_id_get_ref(unsigned short id)
+{
+	return !id;
+}
+
+static inline void mem_cgroup_memcomp_id_put(unsigned short id)
+{
+}
+#endif
 
 static inline void mem_cgroup_uncharge(struct folio *folio)
 {
