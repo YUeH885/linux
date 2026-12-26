@@ -31,6 +31,29 @@ enum es9218p_amp_mode {
 	ES9218P_HIFI2,
 };
 
+enum es9218p_digital_filter {
+	ES9218P_FILTER_MINIMUM_FAST,
+	ES9218P_FILTER_LINEAR_FAST,
+	ES9218P_FILTER_LINEAR_SLOW,
+	ES9218P_FILTER_MINIMUM_SLOW,
+	ES9218P_FILTER_APODIZING_FAST_1,
+	ES9218P_FILTER_APODIZING_FAST_2,
+	ES9218P_FILTER_HYBRID_FAST,
+	ES9218P_FILTER_BRICK_WALL,
+	ES9218P_FILTER_CUSTOM_1,
+	ES9218P_FILTER_CUSTOM_2,
+	ES9218P_FILTER_CUSTOM_3,
+	ES9218P_FILTER_CUSTOM_4,
+	ES9218P_FILTER_COUNT,
+};
+
+struct es9218p_custom_filter {
+	u8 shape;
+	u8 symmetry;
+	s32 stage1[128];
+	s32 stage2[16];
+};
+
 struct es9218p_priv {
 	struct i2c_client *i2c;
 	struct gpio_desc *power;
@@ -43,6 +66,7 @@ struct es9218p_priv {
 	struct device *dev;
 	enum es9218p_state state;
 	enum es9218p_amp_mode amp_mode;
+	enum es9218p_digital_filter digital_filter;
 	unsigned int sample_rate;
 	unsigned int sample_format;
 	unsigned int master_volume;
@@ -94,6 +118,110 @@ static const u8 es9218p_advanced_thd_left[] = { 0x58, 0x02, 0x3c, 0x00 };
 static const u8 es9218p_advanced_thd_right[] = { 0x21, 0x02, 0x64, 0x00 };
 static const u8 es9218p_aux_thd_left[] = { 0x4a, 0x01, 0xe4, 0xfd };
 static const u8 es9218p_aux_thd_right[] = { 0x04, 0x01, 0x0c, 0xfe };
+
+static const u8 es9218p_builtin_filter_shape[] = {
+	[ES9218P_FILTER_MINIMUM_FAST]    = 0x40,
+	[ES9218P_FILTER_LINEAR_FAST]     = 0x00,
+	[ES9218P_FILTER_LINEAR_SLOW]     = 0x20,
+	[ES9218P_FILTER_MINIMUM_SLOW]    = 0x60,
+	[ES9218P_FILTER_APODIZING_FAST_1] = 0x80,
+	[ES9218P_FILTER_APODIZING_FAST_2] = 0xa0,
+	[ES9218P_FILTER_HYBRID_FAST]     = 0xc0,
+	[ES9218P_FILTER_BRICK_WALL]      = 0xe0,
+};
+
+/* Stock LG/ESS custom oversampling FIR coefficients (stage1 128-tap, stage2 16-tap). */
+static const struct es9218p_custom_filter es9218p_custom_filters[] = {
+	{
+		.shape = 0,
+		.symmetry = 1,
+		.stage1 = {
+			39435, 329401, 1360560, 3599246, 6601764, 8388607, 6547850, 1001610,
+			-4505541, -5211008, -621422, 4064305, 3502332, -1242784, -3894015, -1166807,
+			2855579, 2532881, -1339935, -2924582, -80367, 2636097, 1146596, -1970283,
+			-1795151, 1163934, 2064146, -376196, -2034097, -299771, 1794630, 819647,
+			-1427924, -1172210, 1001806, 1366909, -568081, -1424737, 163577, 1371999,
+			187673, -1236340, -472107, 1044192, 684373, -819180, -825173, 581393,
+			899460, -347185, -915049, 129183, 881489, 63537, -809087, -225092,
+			708188, 352362, -588665, -444558, 459555, 502831, -328750, -529834,
+			202807, 529247, -86947, -505444, -14910, 463255, 100207, -407601,
+			-167645, 343169, 216913, -274343, -248603, 205072, 264118, -138622,
+			-265371, 77610, 254603, -24054, -234368, -20767, 207269, 56265,
+			-175733, -82315, 142067, 99291, -108348, -108035, 76223, 109591,
+			-47020, -105189, 21756, 96258, -966, -84164, -15138, 70169,
+			26578, -55507, -33729, 41164, 37138, -27899, -37436, 16357,
+			35525, -6752, -32266, -997, 28572, 7574, -25179, -14901,
+			21439, 27122, -9639, -47260, -51810, -31095, -10524, -1533,
+		},
+		.stage2 = {
+			0, 0, 0, 0, 6917, 36010, 117457, 294022,
+			601886, 1056422, 1624172, 2218368, 2720371, 3007535, 0, 0,
+		},
+	},
+	{
+		.shape = 1,
+		.symmetry = 1,
+		.stage1 = {
+			0, 190799, 718147, 1804532, 3481898, 5536299, 7411221, 8388607,
+			7873874, 5714951, 2416023, -1000917, -3378693, -3938372, -2688907, -411446,
+			1708498, 2659931, 2122733, 557874, -1084853, -1908449, -1574818, -414103,
+			821794, 1417924, 1124432, 225950, -678290, -1054327, -761721, -67611,
+			563184, 761258, 480642, -38190, -449978, -522233, -273035, 91351,
+			335183, 332443, 134036, -101185, -229380, -192459, -50752, 84442,
+			140173, 96992, 12276, -56785, -75761, -39621, 493, 32962,
+			38633, 17568, -618, -164, 62, 18, 0, 0,
+		},
+		.stage2 = {
+			6927430, 6927430, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+		},
+	},
+	{
+		.shape = 0,
+		.symmetry = 0,
+		.stage1 = {
+			-417, 1473, 3176, 1404, -3339, -2060, 4177, 3291,
+			-5719, -4716, 7588, 6691, -10108, -9048, 13208, 11986,
+			-17155, -15435, 22004, 19525, -28016, -24217, 35328, 29596,
+			-44225, -35626, 54922, 42351, -67758, -49730, 83039, 57778,
+			-101197, -66445, 122674, 75734, -148069, -85603, 178075, 96075,
+			-213635, -107173, 255963, 119032, -306783, -131888, 368551, 146257,
+			-445016, -163107, 542118, 184404, -669965, -214274, 847063, 262410,
+			-1111089, -355255, 1550405, 584903, -2419106, -1431913, 4642716, 8388607,
+			4642716, -1431913, -2419106, 584903, 1550405, -355255, -1111089, 262410,
+			847063, -214274, -669965, 184404, 542118, -163107, -445016, 146257,
+			368551, -131888, -306783, 119032, 255963, -107173, -213635, 96075,
+			178075, -85603, -148069, 75734, 122674, -66445, -101197, 57778,
+			83039, -49730, -67758, 42351, 54922, -35626, -44225, 29596,
+			35328, -24217, -28016, 19525, 22004, -15435, -17155, 11986,
+			13208, -9048, -10108, 6691, 7588, -4716, -5719, 3291,
+			4177, -2060, -3339, 1404, 3176, 1473, -417, 0,
+		},
+		.stage2 = {
+			0, 0, 0, 8997, 47076, 154163, 392557, 819728,
+			1472724, 2329930, 3284770, 4177061, 4814439, 5043562, 0, 0,
+		},
+	},
+	{
+		.shape = 0,
+		.symmetry = 0,
+		.stage1 = {
+			-3131, -11380, 17068, 5059, -21148, -10470, 41391, 3177,
+			-60665, 6542, 88359, -29550, -117174, 64953, 148119, -119646,
+			-174668, 195542, 193084, -298418, -194946, 432455, 171955, -606753,
+			-110716, 837093, -7811, -1163276, 220265, 1699543, -606879, -2904582,
+			1311875, 8388607, 8388607, 1311875, -2904582, -606879, 1699543, 220265,
+			-1163276, -7811, 837093, -110716, -606753, 171955, 432455, -194946,
+			-298418, 193084, 195542, -174668, -119646, 148119, 64953, -117174,
+			-29550, 88359, 6542, -60665, 3177, 41391, -10470, -21148,
+			5059, 17068, -11380, -3131,
+		},
+		.stage2 = {
+			0, 0, 0, 0, 0, 0, 99386, 355200,
+			880080, 1746102, 2801046, 3902774, 4736866, 5017414, 0, 0,
+		},
+	},
+};
 
 static int es9218p_jack_status_changed(struct notifier_block *notifier,
 					       unsigned long status, void *jack)
@@ -186,6 +314,17 @@ static int es9218p_set_jack(struct snd_soc_component *component,
 	return 0;
 }
 
+static int es9218p_read(struct es9218p_priv *es, unsigned int reg)
+{
+	int ret;
+
+	ret = i2c_smbus_read_byte_data(es->i2c, reg);
+	if (ret < 0)
+		dev_err(es->dev, "Failed to read register %#x: %d\n", reg, ret);
+
+	return ret;
+}
+
 static int es9218p_write(struct es9218p_priv *es, unsigned int reg, u8 value)
 {
 	int ret;
@@ -195,6 +334,67 @@ static int es9218p_write(struct es9218p_priv *es, unsigned int reg, u8 value)
 		dev_err(es->dev, "Failed to write register %#x: %d\n", reg, ret);
 
 	return ret;
+}
+
+static int es9218p_write_fir_coeff(struct es9218p_priv *es, u8 addr, s32 coeff)
+{
+	int ret;
+
+	ret = es9218p_write(es, ES9218P_REG_FIR_ADDR, addr);
+	if (ret)
+		return ret;
+	ret = es9218p_write(es, ES9218P_REG_FIR_DATA_0, coeff & 0xff);
+	if (ret)
+		return ret;
+	ret = es9218p_write(es, ES9218P_REG_FIR_DATA_1, (coeff >> 8) & 0xff);
+	if (ret)
+		return ret;
+	return es9218p_write(es, ES9218P_REG_FIR_DATA_2, (coeff >> 16) & 0xff);
+}
+
+static int es9218p_apply_filter(struct es9218p_priv *es)
+{
+	const struct es9218p_custom_filter *custom;
+	int reg, i, ret;
+	u8 base, cfg;
+
+	reg = es9218p_read(es, ES9218P_REG_FILTER);
+	if (reg < 0)
+		return reg;
+	base = reg & ~ES9218P_FILTER_SHAPE_MASK;
+
+	if (es->digital_filter < ES9218P_FILTER_CUSTOM_1) {
+		ret = es9218p_write(es, ES9218P_REG_FIR_CFG, 0x00);
+		if (ret)
+			return ret;
+		return es9218p_write(es, ES9218P_REG_FILTER,
+				     base | es9218p_builtin_filter_shape[es->digital_filter]);
+	}
+
+	custom = &es9218p_custom_filters[es->digital_filter - ES9218P_FILTER_CUSTOM_1];
+	cfg = custom->symmetry << ES9218P_FIR_CFG_SYM_SHIFT;
+
+	/* Disable custom filter and enable coefficient RAM writes before loading taps. */
+	ret = es9218p_write(es, ES9218P_REG_FIR_CFG, cfg | ES9218P_FIR_CFG_WE);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(custom->stage1); i++) {
+		ret = es9218p_write_fir_coeff(es, i, custom->stage1[i]);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(custom->stage2); i++) {
+		ret = es9218p_write_fir_coeff(es, 128 + i, custom->stage2[i]);
+		if (ret)
+			return ret;
+	}
+
+	ret = es9218p_write(es, ES9218P_REG_FILTER,
+			    base | ((custom->shape << 5) & ES9218P_FILTER_SHAPE_MASK) | 0x80);
+	if (ret)
+		return ret;
+	return es9218p_write(es, ES9218P_REG_FIR_CFG, cfg | ES9218P_FIR_CFG_EN);
 }
 
 static int es9218p_write_sequence(struct es9218p_priv *es,
@@ -330,6 +530,9 @@ static int es9218p_amp_start(struct es9218p_priv *es)
 		if (ret)
 			goto err_bypass;
 	}
+	ret = es9218p_apply_filter(es);
+	if (ret)
+		goto err_bypass;
 
 	/* Program the ESS factory override sequence for the amplifier and pumps. */
 	ret = es9218p_write(es, ES9218P_REG_OUTPUT_CONFIG, 0x07);
@@ -483,6 +686,66 @@ static const char * const es9218p_amp_mode_text[] = { "HiFi1", "HiFi2" };
 static SOC_ENUM_SINGLE_EXT_DECL(es9218p_amp_mode_enum,
 				es9218p_amp_mode_text);
 
+static int es9218p_filter_get(struct snd_kcontrol *control,
+			      struct snd_ctl_elem_value *value)
+{
+	struct es9218p_priv *es = snd_soc_component_get_drvdata(
+		snd_kcontrol_chip(control));
+
+	mutex_lock(&es->lock);
+	value->value.enumerated.item[0] = es->digital_filter;
+	mutex_unlock(&es->lock);
+	return 0;
+}
+
+static int es9218p_filter_put(struct snd_kcontrol *control,
+			      struct snd_ctl_elem_value *value)
+{
+	struct es9218p_priv *es = snd_soc_component_get_drvdata(
+		snd_kcontrol_chip(control));
+	unsigned int filter = value->value.enumerated.item[0];
+	enum es9218p_digital_filter old_filter;
+	int ret = 0;
+
+	if (filter >= ES9218P_FILTER_COUNT)
+		return -EINVAL;
+
+	mutex_lock(&es->lock);
+	if (es->digital_filter == filter)
+		goto out;
+	old_filter = es->digital_filter;
+	es->digital_filter = filter;
+	if (es->state == ES9218P_HIFI || es->state == ES9218P_IDLE ||
+	    es->state == ES9218P_ACTIVE) {
+		ret = es9218p_apply_filter(es);
+		if (ret) {
+			es->digital_filter = old_filter;
+			goto out;
+		}
+	}
+	ret = 1;
+out:
+	mutex_unlock(&es->lock);
+	return ret;
+}
+
+static const char * const es9218p_filter_text[] = {
+	"Minimum Phase Fast",
+	"Linear Phase Fast",
+	"Linear Phase Slow",
+	"Minimum Phase Slow",
+	"Apodizing Fast 1",
+	"Apodizing Fast 2",
+	"Hybrid Fast",
+	"Brick Wall",
+	"Custom 1",
+	"Custom 2",
+	"Custom 3",
+	"Custom 4",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(es9218p_filter_enum, es9218p_filter_text);
+
 static int es9218p_volume_get(struct snd_kcontrol *control,
 			      struct snd_ctl_elem_value *value)
 {
@@ -584,6 +847,8 @@ static const struct snd_kcontrol_new es9218p_controls[] = {
 			 es9218p_state_get, NULL, SNDRV_CTL_ELEM_ACCESS_READ),
 	SOC_ENUM_EXT("Es9218 Amplifier Mode", es9218p_amp_mode_enum,
 		     es9218p_amp_mode_get, es9218p_amp_mode_put),
+	SOC_ENUM_EXT("Es9218 Digital Filter", es9218p_filter_enum,
+		     es9218p_filter_get, es9218p_filter_put),
 	SOC_SINGLE_EXT("Es9018 Left Volume", SND_SOC_NOPM, 0, 255, 0,
 		       es9218p_volume_get, es9218p_volume_put),
 	SOC_SINGLE_EXT("Es9018 Right Volume", SND_SOC_NOPM, 1, 255, 0,
@@ -731,6 +996,7 @@ static int es9218p_probe(struct i2c_client *client)
 	es->dev = dev;
 	es->state = ES9218P_CLOSE;
 	es->amp_mode = ES9218P_HIFI1;
+	es->digital_filter = ES9218P_FILTER_MINIMUM_FAST;
 	es->sample_rate = 48000;
 	es->sample_format = ES9218P_INPUT_16BIT;
 	es->master_volume = 4;
