@@ -436,7 +436,8 @@ static const struct pm8941_data resin_data = {
 	.status_bit = PON_RESIN_N_SET,
 	.name = "pm8941_resin",
 	.phys = "pm8941_resin/input0",
-	.supports_ps_hold_poff_config = true,
+	/* PS_HOLD reset config is owned by pwrkey on the shared PON block. */
+	.supports_ps_hold_poff_config = false,
 	.supports_debounce_config = true,
 	.has_pon_pbs = false,
 	.wakeup_source_default = false,
