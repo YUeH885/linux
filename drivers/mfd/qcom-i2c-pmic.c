@@ -487,7 +487,23 @@ static int qcom_i2c_pmic_init_irqs(struct qcom_i2c_pmic *pmic)
 	for (i = 0; i < pmic->num_periphs; i++) {
 		struct qcom_i2c_pmic_periph *periph = &pmic->periphs[i];
 
-		for (config = 0; config < QCOM_I2C_PMIC_CFG_COUNT; config++) {
+		/*
+		 * Mask and clear bootloader-leftover IRQs before enabling the
+		 * summary IRQ so unmapped peripheral interrupts do not fire
+		 * before child module drivers probe.
+		 */
+		ret = regmap_write(pmic->regmap,
+				   periph->base | QCOM_I2C_PMIC_ENABLE_CLEAR,
+				   U8_MAX);
+		if (ret)
+			return ret;
+		ret = regmap_write(pmic->regmap,
+				   periph->base | QCOM_I2C_PMIC_LATCHED_CLEAR,
+				   U8_MAX);
+		if (ret)
+			return ret;
+
+		for (config = 0; config < QCOM_I2C_PMIC_CFG_ENABLE; config++) {
 			ret = regmap_read(pmic->regmap,
 					  periph->base |
 					  qcom_i2c_pmic_config_offsets[config],
@@ -497,6 +513,8 @@ static int qcom_i2c_pmic_init_irqs(struct qcom_i2c_pmic *pmic)
 			periph->desired[config] = value;
 			periph->applied[config] = value;
 		}
+		periph->desired[QCOM_I2C_PMIC_CFG_ENABLE] = 0;
+		periph->applied[QCOM_I2C_PMIC_CFG_ENABLE] = 0;
 	}
 
 	return 0;
