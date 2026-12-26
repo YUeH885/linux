@@ -386,13 +386,22 @@ struct msm_routing_data {
 	unsigned int tx_profile;
 };
 
+enum q6routing_tx_profile {
+	Q6ROUTING_TX_UNPROCESSED = 0,
+	Q6ROUTING_TX_SPEAKER_ECNS,
+	Q6ROUTING_TX_HANDSET_ECNS,
+	Q6ROUTING_TX_CAMCORDER_NS,
+	Q6ROUTING_TX_STEREO_MBDRC,
+	Q6ROUTING_TX_HEADSET_ECNS,
+};
+
 static const char * const q6routing_tx_profile_texts[] = {
-	"Unprocessed",
-	"Speaker ECNS",
-	"Handset ECNS",
-	"Camcorder NS",
-	"Stereo MBDRC",
-	"Headset ECNS",
+	[Q6ROUTING_TX_UNPROCESSED]  = "Unprocessed",
+	[Q6ROUTING_TX_SPEAKER_ECNS] = "Speaker ECNS",
+	[Q6ROUTING_TX_HANDSET_ECNS] = "Handset ECNS",
+	[Q6ROUTING_TX_CAMCORDER_NS] = "Camcorder NS",
+	[Q6ROUTING_TX_STEREO_MBDRC] = "Stereo MBDRC",
+	[Q6ROUTING_TX_HEADSET_ECNS] = "Headset ECNS",
 };
 
 static SOC_ENUM_SINGLE_EXT_DECL(q6routing_tx_profile_enum,
@@ -426,20 +435,24 @@ static int q6routing_map_stream(struct msm_routing_data *data,
 	int topology = NULL_COPP_TOPOLOGY;
 	int ec_ref_port = -1;
 	int channels = pdata->channels;
+	int app_type = 0;
 	bool have_cal = false;
 	int copp_idx, ret;
 
 	if (pdata->path_type == ADM_PATH_LIVE_REC &&
 	    session->port_id == SLIMBUS_0_TX &&
-	    data->tx_profile > 0) {
+	    data->tx_profile > Q6ROUTING_TX_UNPROCESSED) {
 		ret = q6core_cal_get(Q6CAL_KIND_ADM_TX, data->tx_profile, &cal);
 		if (!ret) {
 			topology = cal.topology_id;
 			if (cal.aux_id & BIT(0))
-				ec_ref_port = SECONDARY_MI2S_RX;
+				ec_ref_port = data->tx_profile == Q6ROUTING_TX_HEADSET_ECNS ?
+					      TERTIARY_MI2S_RX : SECONDARY_MI2S_RX;
 			/* Single-mic topologies require a 1-channel COPP. */
 			if (!(cal.aux_id & BIT(1)))
 				channels = 1;
+			/* Isolate COPPs by profile so switching resets AEC adaptive state. */
+			app_type = data->tx_profile;
 			have_cal = true;
 		} else if (ret != -ENOENT && ret != -ENODEV) {
 			dev_warn(data->dev,
@@ -450,7 +463,8 @@ static int q6routing_map_stream(struct msm_routing_data *data,
 
 	copp = q6adm_open_ec(data->dev, session->port_id, ec_ref_port,
 			     pdata->path_type, pdata->sample_rate, channels,
-			     topology, perf_mode, pdata->bits_per_sample, 0, 0,
+			     topology, perf_mode, pdata->bits_per_sample,
+			     app_type, 0,
 			     pdata->channel_map[0] ? pdata->channel_map : NULL);
 	if (IS_ERR(copp)) {
 		if (have_cal)
@@ -1425,7 +1439,7 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	data->dev = dev;
-	data->tx_profile = 1; /* Speaker ECNS */
+	data->tx_profile = Q6ROUTING_TX_SPEAKER_ECNS;
 
 	mutex_init(&data->lock);
 	dev_set_drvdata(dev, data);
