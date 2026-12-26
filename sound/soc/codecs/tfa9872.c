@@ -55,6 +55,9 @@
 static const char * const tfa9872_profiles[] = {
 	"stereo",
 	"boombox",
+	"spkphone",
+	"combo",
+	"bypass",
 };
 
 static const char * const tfa9872_channels[] = {
@@ -744,6 +747,8 @@ static int tfa9872_profile_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct tfa9872_priv *tfa = snd_soc_component_get_drvdata(component);
 	unsigned int item = ucontrol->value.enumerated.item[0];
+	unsigned int old_idx;
+	int ret = 0;
 
 	if (item >= ARRAY_SIZE(tfa9872_profiles))
 		return -EINVAL;
@@ -752,10 +757,32 @@ static int tfa9872_profile_put(struct snd_kcontrol *kcontrol,
 	if (tfa->profile_idx == item)
 		return 0;
 
+	old_idx = tfa->profile_idx;
 	tfa->profile_idx = item;
 	if (tfa->config) {
 		tfa9872_config_free(tfa->config);
 		tfa->config = NULL;
+	}
+
+	if (tfa->enabled && tfa->playback_active) {
+		ret = tfa9872_stop(tfa);
+		if (!ret)
+			ret = tfa9872_configure(tfa);
+		if (!ret)
+			ret = tfa9872_unmute(tfa);
+		if (ret) {
+			int stop_ret = tfa9872_stop(tfa);
+
+			if (stop_ret)
+				dev_err(tfa->dev, "failed to power down amplifier: %d\n",
+					stop_ret);
+			tfa->profile_idx = old_idx;
+			if (tfa->config) {
+				tfa9872_config_free(tfa->config);
+				tfa->config = NULL;
+			}
+			return ret;
+		}
 	}
 	return 1;
 }
