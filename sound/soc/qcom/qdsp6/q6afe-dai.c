@@ -504,7 +504,15 @@ static int q6slim_set_channel_map(struct snd_soc_dai *dai,
 	struct q6afe_port_config *pcfg = &dai_data->port_config[dai->id];
 	int i;
 
-	if (dai->id & 0x1) {
+	switch (dai->id) {
+	case SLIMBUS_0_TX:
+	case SLIMBUS_1_TX:
+	case SLIMBUS_2_TX:
+	case SLIMBUS_3_TX:
+	case SLIMBUS_4_TX:
+	case SLIMBUS_5_TX:
+	case SLIMBUS_6_TX:
+	case SLIMBUS_7_TX:
 		/* TX */
 		if (!tx_slot) {
 			pr_err("%s: tx slot not found\n", __func__);
@@ -515,19 +523,30 @@ static int q6slim_set_channel_map(struct snd_soc_dai *dai,
 			pcfg->slim.ch_mapping[i] = tx_slot[i];
 
 		pcfg->slim.num_channels = tx_num;
-
-
-	} else {
+		break;
+	case SLIMBUS_0_RX:
+	case SLIMBUS_1_RX:
+	case SLIMBUS_2_RX:
+	case SLIMBUS_3_RX:
+	case SLIMBUS_4_RX:
+	case SLIMBUS_5_RX:
+	case SLIMBUS_6_RX:
+	case SLIMBUS_7_RX:
+		/* RX */
 		if (!rx_slot) {
 			pr_err("%s: rx slot not found\n", __func__);
 			return -EINVAL;
 		}
 
 		for (i = 0; i < rx_num; i++)
-			pcfg->slim.ch_mapping[i] =   rx_slot[i];
+			pcfg->slim.ch_mapping[i] = rx_slot[i];
 
 		pcfg->slim.num_channels = rx_num;
-
+		break;
+	default:
+		dev_err(dai->dev, "%s: invalid dai id 0x%x\n",
+			__func__, dai->id);
+		return -EINVAL;
 	}
 
 	return 0;
