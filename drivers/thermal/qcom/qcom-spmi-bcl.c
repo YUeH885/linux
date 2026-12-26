@@ -5,8 +5,10 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -20,20 +22,43 @@
 #define BCL_IBAT_MIN_UA		39064
 #define BCL_IBAT_MAX_UA		5000127
 #define BCL_NUM_LEVELS		3
+#define BCL_CXSD_BLOCK_LATENCY_US	100
+
+struct qcom_bcl {
+	struct regmap *regmap;
+	struct mutex lock;
+	struct pm_qos_request pm_qos;
+	unsigned int status_reg;
+};
 
 struct qcom_bcl_level {
-	struct regmap *regmap;
-	unsigned int status_reg;
+	struct qcom_bcl *bcl;
 	unsigned int mask;
 };
+
+static void qcom_bcl_remove_qos(void *data)
+{
+	cpu_latency_qos_remove_request(data);
+}
+
+static void qcom_bcl_disable_irq_wake(void *data)
+{
+	disable_irq_wake((unsigned long)data);
+}
 
 static int qcom_bcl_get_temp(struct thermal_zone_device *zone, int *temp)
 {
 	struct qcom_bcl_level *level = thermal_zone_device_priv(zone);
+	struct qcom_bcl *bcl = level->bcl;
 	unsigned int status;
 	int ret;
 
-	ret = regmap_read(level->regmap, level->status_reg, &status);
+	mutex_lock(&bcl->lock);
+	/* Prevent cluster CXSD while issuing SPMI transactions to PM8150B. */
+	cpu_latency_qos_update_request(&bcl->pm_qos, BCL_CXSD_BLOCK_LATENCY_US);
+	ret = regmap_read(bcl->regmap, bcl->status_reg, &status);
+	cpu_latency_qos_update_request(&bcl->pm_qos, PM_QOS_DEFAULT_VALUE);
+	mutex_unlock(&bcl->lock);
 	if (ret)
 		return ret;
 
@@ -58,6 +83,7 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct thermal_zone_device *zone;
 	struct qcom_bcl_level *levels;
+	struct qcom_bcl *bcl;
 	struct regmap *regmap;
 	u32 ibat_limits[2];
 	u8 ibat_thresholds[2];
@@ -80,6 +106,17 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 	    ibat_limits[0] > ibat_limits[1])
 		return dev_err_probe(dev, -EINVAL, "Invalid battery current limits\n");
 
+	bcl = devm_kzalloc(dev, sizeof(*bcl), GFP_KERNEL);
+	if (!bcl)
+		return -ENOMEM;
+	bcl->regmap = regmap;
+	bcl->status_reg = base + BCL_STATUS;
+	mutex_init(&bcl->lock);
+	cpu_latency_qos_add_request(&bcl->pm_qos, PM_QOS_DEFAULT_VALUE);
+	ret = devm_add_action_or_reset(dev, qcom_bcl_remove_qos, &bcl->pm_qos);
+	if (ret)
+		return ret;
+
 	levels = devm_kcalloc(dev, BCL_NUM_LEVELS, sizeof(*levels), GFP_KERNEL);
 	if (!levels)
 		return -ENOMEM;
@@ -100,8 +137,7 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 		irq = platform_get_irq(pdev, i);
 		if (irq < 0)
 			return irq;
-		levels[i].regmap = regmap;
-		levels[i].status_reg = base + BCL_STATUS;
+		levels[i].bcl = bcl;
 		levels[i].mask = BIT(i);
 		zone = devm_thermal_of_zone_register(dev, i, &levels[i], &qcom_bcl_ops);
 		if (IS_ERR(zone))
@@ -112,6 +148,13 @@ static int qcom_bcl_probe(struct platform_device *pdev)
 						thermal_zone_device_type(zone), zone);
 		if (ret)
 			return dev_err_probe(dev, ret, "Failed to request BCL level %d IRQ\n", i);
+
+		if (!enable_irq_wake(irq)) {
+			ret = devm_add_action_or_reset(dev, qcom_bcl_disable_irq_wake,
+						       (void *)(unsigned long)irq);
+			if (ret)
+				return ret;
+		}
 	}
 
 	return 0;
