@@ -38,11 +38,13 @@ static int q6voice_profile_put(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
 	struct q6voice *v = snd_soc_component_get_drvdata(c);
 	unsigned int next = ucontrol->value.enumerated.item[0];
+	int ret;
 
 	if (q6voice_get_profile(v) == next)
 		return 0;
 
-	return q6voice_set_profile(v, next) ? -EINVAL : 1;
+	ret = q6voice_set_profile(v, next);
+	return ret < 0 ? ret : 1;
 }
 
 static const struct snd_kcontrol_new q6voice_controls[] = {

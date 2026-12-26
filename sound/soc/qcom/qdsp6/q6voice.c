@@ -88,6 +88,10 @@ static int q6voice_path_start(struct q6voice_path *p)
 	int tx_port, rx_port, ret;
 	bool mvm_created = false, cvp_created = false;
 
+	/* Single-mic voice topologies reject 2-channel CVP device configuration. */
+	if (profile >= Q6VOICE_PROFILE_HEADSET_SMIC)
+		tx_ch = 1;
+
 	dev_dbg(dev, "start path %d profile %u\n", p->type, profile);
 
 	tx_port = q6afe_get_port_id(p->tx_port);
@@ -463,10 +467,52 @@ EXPORT_SYMBOL_GPL(q6voice_get_profile);
 
 int q6voice_set_profile(struct q6voice *v, unsigned int profile)
 {
+	enum q6voice_path_type path;
+	unsigned int old;
+	int ret = 0;
+
 	if (profile >= Q6VOICE_PROFILE_COUNT)
 		return -EINVAL;
 
+	old = READ_ONCE(v->profile);
+	if (old == profile)
+		return 0;
+
 	WRITE_ONCE(v->profile, profile);
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
+		struct q6voice_path *p = &v->paths[path];
+
+		mutex_lock(&p->lock);
+		if (p->runtime && p->runtime->started == 3) {
+			q6voice_path_stop(p);
+			q6voice_path_destroy(p);
+
+			p->runtime = kzalloc(sizeof(*p->runtime), GFP_KERNEL);
+			if (!p->runtime) {
+				WRITE_ONCE(v->profile, old);
+				mutex_unlock(&p->lock);
+				return -ENOMEM;
+			}
+			p->runtime->started = 3;
+
+			ret = q6voice_path_start(p);
+			if (ret) {
+				dev_err(v->dev,
+					"failed to reload path %d with profile %u: %d\n",
+					path, profile, ret);
+				WRITE_ONCE(v->profile, old);
+				if (q6voice_path_start(p)) {
+					kfree(p->runtime);
+					p->runtime = NULL;
+				}
+				mutex_unlock(&p->lock);
+				return ret;
+			}
+		}
+		mutex_unlock(&p->lock);
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_profile);
