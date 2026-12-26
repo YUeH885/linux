@@ -340,10 +340,12 @@ static int sm8150_late_probe(struct snd_soc_card *card)
 			return ret;
 	}
 	if (data->speaker_feedback) {
-		/* The external DAC allows probing independently of speaker firmware. */
-		ret = sm8150_enable_route(card, es_dai ?
-					 "TERT_MI2S_RX Audio Mixer MultiMedia1" :
-					 "SEC_MI2S_RX Audio Mixer MultiMedia1");
+		ret = sm8150_enable_route(card, "SEC_MI2S_RX Audio Mixer MultiMedia1");
+		if (ret < 0)
+			return ret;
+	}
+	if (es_dai) {
+		ret = sm8150_enable_route(card, "TERT_MI2S_RX Audio Mixer MultiMedia6");
 		if (ret < 0)
 			return ret;
 	}

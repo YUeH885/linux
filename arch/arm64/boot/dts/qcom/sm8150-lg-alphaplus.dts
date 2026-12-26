@@ -705,6 +705,13 @@
 			};
 		};
 
+		mm6-dai-link {
+			link-name = "MultiMedia6";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA6>;
+			};
+		};
+
 		bluetooth-playback-dai-link {
 			link-name = "Bluetooth SCO Playback";
 			cpu {
@@ -2524,6 +2531,11 @@
 	dai@4 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
 		direction = <Q6ASM_DAI_TX>;
+	};
+
+	dai@5 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
+		direction = <Q6ASM_DAI_RX>;
 	};
 };
 
