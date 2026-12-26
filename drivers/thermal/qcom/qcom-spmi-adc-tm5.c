@@ -15,6 +15,8 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
@@ -37,6 +39,7 @@
 
 #define ADC5_MAX_CHANNEL                        0xc0
 #define ADC_TM5_NUM_CHANNELS		8
+#define ADC_TM5_CXSD_BLOCK_LATENCY_US	100
 
 #define ADC_TM5_STATUS_LOW			0x0a
 
@@ -239,8 +242,15 @@ struct adc_tm5_chip {
 	unsigned int		decimation;
 	unsigned int		avg_samples;
 	u16			base;
+	u8			en_ctl_saved;
 	struct mutex		adc_mutex_lock;
+	struct pm_qos_request	pm_qos;
 };
+
+static void adc_tm5_remove_qos(void *data)
+{
+	cpu_latency_qos_remove_request(data);
+}
 
 static int adc_tm5_read(struct adc_tm5_chip *adc_tm, u16 offset, u8 *data, int len)
 {
@@ -383,11 +393,14 @@ static int adc_tm5_disable_channel(struct adc_tm5_channel *channel)
 	int ret;
 
 	mutex_lock(&chip->adc_mutex_lock);
+	/* Keep CPUs out of cluster CXSD while programming PMIC BTM registers. */
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 	ret = adc_tm5_reg_update(chip, reg,
 				 ADC_TM5_M_MEAS_EN |
 				 ADC_TM5_M_HIGH_THR_INT_EN |
 				 ADC_TM5_M_LOW_THR_INT_EN,
 				 0);
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	mutex_unlock(&chip->adc_mutex_lock);
 	return ret;
 }
@@ -453,6 +466,7 @@ static int adc_tm5_gen2_disable_channel(struct adc_tm5_channel *channel)
 	u8 val;
 
 	mutex_lock(&chip->adc_mutex_lock);
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 
 	channel->meas_en = false;
 	channel->high_thr_en = false;
@@ -486,6 +500,7 @@ static int adc_tm5_gen2_disable_channel(struct adc_tm5_channel *channel)
 		dev_err(chip->dev, "adc-tm channel configure failed with %d\n", ret);
 
 disable_fail:
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	mutex_unlock(&chip->adc_mutex_lock);
 	return ret;
 }
@@ -521,6 +536,7 @@ static int adc_tm5_configure(struct adc_tm5_channel *channel, int low, int high)
 	int ret;
 
 	mutex_lock(&chip->adc_mutex_lock);
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 
 	ret = adc_tm5_read(chip, reg, buf, sizeof(buf));
 	if (ret) {
@@ -586,6 +602,7 @@ static int adc_tm5_configure(struct adc_tm5_channel *channel, int low, int high)
 	ret = adc_tm5_enable(chip);
 
 out_unlock:
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	mutex_unlock(&chip->adc_mutex_lock);
 	return ret;
 }
@@ -598,6 +615,7 @@ static int adc_tm5_gen2_configure(struct adc_tm5_channel *channel, int low, int 
 	u16 adc_code;
 
 	mutex_lock(&chip->adc_mutex_lock);
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 
 	channel->meas_en = true;
 
@@ -662,6 +680,7 @@ static int adc_tm5_gen2_configure(struct adc_tm5_channel *channel, int low, int 
 		dev_err(chip->dev, "adc-tm channel configure failed with %d\n", ret);
 
 config_fail:
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	mutex_unlock(&chip->adc_mutex_lock);
 	return ret;
 }
@@ -734,11 +753,10 @@ static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 		}
 	}
 
-	mutex_init(&chip->adc_mutex_lock);
-
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 	ret = adc_tm5_read(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
 	if (ret)
-		return ret;
+		goto out;
 
 	dig_param &= ~ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK;
 	dig_param |= FIELD_PREP(ADC_TM5_ADC_DIG_PARAM_DEC_RATIO_MASK,
@@ -751,6 +769,8 @@ static int adc_tm_hc_init(struct adc_tm5_chip *chip)
 	if (ret)
 		dev_err(chip->dev, "global param write failed: %d\n", ret);
 
+out:
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	return ret;
 }
 
@@ -760,25 +780,25 @@ static int adc_tm5_init(struct adc_tm5_chip *chip)
 	int ret;
 	unsigned int i;
 
-	mutex_init(&chip->adc_mutex_lock);
-
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 	ret = adc_tm5_read(chip, ADC_TM5_NUM_BTM,
 			   &channels_available, sizeof(channels_available));
 	if (ret) {
 		dev_err(chip->dev, "read failed for BTM channels\n");
-		return ret;
+		goto out;
 	}
 
 	for (i = 0; i < chip->nchannels; i++) {
 		if (chip->channels[i].channel >= channels_available) {
 			dev_err(chip->dev, "Invalid channel %d\n", chip->channels[i].channel);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto out;
 		}
 	}
 
 	ret = adc_tm5_read(chip, ADC_TM5_ADC_DIG_PARAM, &dig_param, 1);
 	if (ret)
-		return ret;
+		goto out;
 
 	/*
 	 * Program global BTM parameters discretely with DEC_RATIO_SEL in
@@ -799,11 +819,11 @@ static int adc_tm5_init(struct adc_tm5_chip *chip)
 		ret = adc_tm5_write(chip, ADC_TM5_MEAS_INTERVAL_CTL, &timer1, 1);
 	if (!ret)
 		ret = adc_tm5_write(chip, ADC_TM5_MEAS_INTERVAL_CTL2, &timer23, 1);
-	if (ret) {
+	if (ret)
 		dev_err(chip->dev, "global param write failed: %d\n", ret);
-		return ret;
-	}
 
+out:
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	return ret;
 }
 
@@ -813,22 +833,24 @@ static int adc_tm5_gen2_init(struct adc_tm5_chip *chip)
 	int ret;
 	unsigned int i;
 
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
 	ret = adc_tm5_read(chip, ADC_TM5_NUM_BTM,
 			   &channels_available, sizeof(channels_available));
 	if (ret) {
 		dev_err(chip->dev, "read failed for BTM channels\n");
-		return ret;
+		goto out;
 	}
 
 	for (i = 0; i < chip->nchannels; i++) {
 		if (chip->channels[i].channel >= channels_available) {
 			dev_err(chip->dev, "Invalid channel %d\n", chip->channels[i].channel);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto out;
 		}
 	}
 
-	mutex_init(&chip->adc_mutex_lock);
-
+out:
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
 	return ret;
 }
 
@@ -1071,6 +1093,12 @@ static int adc_tm5_probe(struct platform_device *pdev)
 	adc_tm->regmap = regmap;
 	adc_tm->dev = dev;
 	adc_tm->base = reg;
+	mutex_init(&adc_tm->adc_mutex_lock);
+	cpu_latency_qos_add_request(&adc_tm->pm_qos, PM_QOS_DEFAULT_VALUE);
+	ret = devm_add_action_or_reset(dev, adc_tm5_remove_qos, &adc_tm->pm_qos);
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, adc_tm);
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1110,6 +1138,54 @@ static int adc_tm5_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int adc_tm5_suspend(struct device *dev)
+{
+	struct adc_tm5_chip *chip = dev_get_drvdata(dev);
+	u16 en_reg = chip->data->gen == ADC_TM5_GEN2 ?
+		     ADC_TM_GEN2_EN_CTL1 : ADC_TM_EN_CTL1;
+	u8 en_bit = chip->data->gen == ADC_TM5_GEN2 ?
+		    ADC_TM_GEN2_EN : ADC_TM_EN;
+	u8 val = 0;
+	int ret = 0;
+
+	if (device_may_wakeup(dev))
+		return 0;
+
+	mutex_lock(&chip->adc_mutex_lock);
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
+	ret = adc_tm5_read(chip, en_reg, &chip->en_ctl_saved, 1);
+	if (!ret && (chip->en_ctl_saved & en_bit))
+		ret = adc_tm5_write(chip, en_reg, &val, 1);
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
+	mutex_unlock(&chip->adc_mutex_lock);
+
+	return ret;
+}
+
+static int adc_tm5_resume(struct device *dev)
+{
+	struct adc_tm5_chip *chip = dev_get_drvdata(dev);
+	u8 en_bit = chip->data->gen == ADC_TM5_GEN2 ?
+		    ADC_TM_GEN2_EN : ADC_TM_EN;
+	int ret = 0;
+
+	if (device_may_wakeup(dev) || !(chip->en_ctl_saved & en_bit))
+		return 0;
+
+	mutex_lock(&chip->adc_mutex_lock);
+	cpu_latency_qos_update_request(&chip->pm_qos, ADC_TM5_CXSD_BLOCK_LATENCY_US);
+	if (chip->data->gen == ADC_TM5_GEN2)
+		ret = adc_tm5_gen2_conv_req(chip);
+	else
+		ret = adc_tm5_enable(chip);
+	cpu_latency_qos_update_request(&chip->pm_qos, PM_QOS_DEFAULT_VALUE);
+	mutex_unlock(&chip->adc_mutex_lock);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(adc_tm5_pm_ops, adc_tm5_suspend, adc_tm5_resume);
+
 static const struct of_device_id adc_tm5_match_table[] = {
 	{
 		.compatible = "qcom,spmi-adc-tm5",
@@ -1131,6 +1207,7 @@ static struct platform_driver adc_tm5_driver = {
 	.driver = {
 		.name = "qcom-spmi-adc-tm5",
 		.of_match_table = adc_tm5_match_table,
+		.pm = pm_sleep_ptr(&adc_tm5_pm_ops),
 	},
 	.probe = adc_tm5_probe,
 };
