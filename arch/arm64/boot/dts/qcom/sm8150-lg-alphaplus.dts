@@ -398,6 +398,7 @@
 				map0 {
 					trip = <&bcl_lvl0>;
 					cooling-device =
+						<&cpu4 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&cpu7 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&gpu 2 2>;
 				};
@@ -423,7 +424,7 @@
 					cooling-device =
 						<&cpu4 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
 						<&cpu7 THERMAL_MAX_LIMIT THERMAL_MAX_LIMIT>,
-						<&gpu 3 3>;
+						<&gpu 4 4>;
 				};
 			};
 		};
