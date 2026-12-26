@@ -923,6 +923,41 @@ static int dpu_encoder_dsi_set_idle(struct dpu_encoder_virt *dpu_enc, bool idle)
 	return msm_dsi_set_idle(priv->kms->dsi[info->h_tile_instance[0]], idle);
 }
 
+/*
+ * Exit command-mode DSI idle ULPS once before panel/bridge atomic_disable()
+ * sends DCS commands, preventing per-command ULPS and OPP/RPMh bounces.
+ */
+void dpu_encoder_prepare_disable(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	int ret;
+
+	if (!drm_enc)
+		return;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    !dpu_enc->disp_info.is_cmd_mode)
+		return;
+
+	mutex_lock(&dpu_enc->enc_lock);
+	if (!dpu_enc->enabled) {
+		mutex_unlock(&dpu_enc->enc_lock);
+		return;
+	}
+
+	dpu_encoder_wait_for_tx_complete(drm_enc);
+	cancel_delayed_work_sync(&dpu_enc->delayed_off_work);
+
+	mutex_lock(&dpu_enc->rc_lock);
+	ret = dpu_encoder_dsi_set_idle(dpu_enc, false);
+	if (ret)
+		DPU_ERROR_ENC(dpu_enc,
+			      "DSI idle exit failed before disable: %d\n", ret);
+	mutex_unlock(&dpu_enc->rc_lock);
+	mutex_unlock(&dpu_enc->enc_lock);
+}
+
 static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 		u32 sw_event)
 {
