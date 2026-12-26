@@ -276,13 +276,15 @@ static int irs2381c_flash_read(struct irs2381c *irs2381c, u32 flash_addr,
 			goto out_free;
 
 		/*
-		 * Wait before the first SPI_STATUS read so the bridge has time
-		 * to de-assert idle after SPI_TRIG; otherwise an immediate poll
-		 * can see stale idle=1 and race SRAM reads against SPI writes.
+		 * Give the SPI master bridge time to de-assert idle after
+		 * SPI_TRIG before polling SPI_STATUS; read_poll_timeout()'s
+		 * built-in sleep_before_read can wake at sleep_us/4 (~50 us)
+		 * and observe stale idle=1 while SRAM is still being written.
 		 */
+		usleep_range(500, 750);
 		poll_ret = read_poll_timeout(cci_read, ret,
 					     ret || (status & 0x0001),
-					     200, 10000, true,
+					     500, 20000, false,
 					     irs2381c->regmap,
 					     IRS2381C_REG_SPI_STATUS,
 					     &status, NULL);
@@ -744,12 +746,20 @@ static void irs2381c_load_zwetschge(struct irs2381c *irs2381c)
 	if (uc_addr && uc_size >= 16 && uc_size <= IRS2381C_ZWETSCHGE_MAX_UC_SIZE) {
 		uc_buf = kmalloc(uc_size, GFP_KERNEL);
 		if (uc_buf) {
-			ret = irs2381c_flash_read(irs2381c, uc_addr, uc_buf, uc_size);
-			if (!ret)
-				irs2381c_parse_elena_usecases(irs2381c, uc_buf, uc_size);
-			else
-				dev_warn(irs2381c->dev,
-					 "failed to read Elena use-cases: %d\n", ret);
+			for (unsigned int attempt = 0; attempt < 2; attempt++) {
+				ret = irs2381c_flash_read(irs2381c, uc_addr,
+							  uc_buf, uc_size);
+				if (ret) {
+					dev_warn(irs2381c->dev,
+						 "failed to read Elena use-cases: %d\n",
+						 ret);
+					break;
+				}
+				if (!irs2381c_parse_elena_usecases(irs2381c, uc_buf,
+								   uc_size))
+					break;
+				irs2381c->num_modes = 0;
+			}
 			kfree(uc_buf);
 		}
 	}
