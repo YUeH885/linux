@@ -181,7 +181,7 @@ static unsigned long mc16_aging_now(void)
 
 static void mc16_queue_aging(unsigned long delay)
 {
-	mod_delayed_work(system_unbound_wq, &mc16_retained_aging, delay);
+	mod_delayed_work(system_dfl_wq, &mc16_retained_aging, delay);
 }
 
 static void mc16_schedule_aging(void)
