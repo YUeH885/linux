@@ -8,6 +8,10 @@ struct q6voice_session;
 
 struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path);
 
+int q6mvm_map_memory(struct q6voice_session *mvm, void *table_vaddr,
+		     phys_addr_t table_dsp_addr, phys_addr_t data_dsp_addr,
+		     size_t data_size, u32 *mem_handle);
+int q6mvm_unmap_memory(struct q6voice_session *mvm, u32 mem_handle);
 int q6mvm_attach(struct q6voice_session *mvm, struct q6voice_session *cvp,
 		 bool state);
 int q6mvm_start(struct q6voice_session *mvm, bool state);

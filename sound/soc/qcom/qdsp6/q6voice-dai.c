@@ -4,12 +4,51 @@
 
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6voice.h>
 #include "q6voice.h"
 
 #define DRV_NAME	"q6voice-dai"
+
+static const char * const q6voice_profile_texts[] = {
+	"Handset DMIC",
+	"Speaker DMIC",
+	"Headset SMIC",
+	"Bluetooth SCO",
+	"Default SM_ECNS",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6voice_profile_enum, q6voice_profile_texts);
+
+static int q6voice_profile_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.enumerated.item[0] = q6voice_get_profile(v);
+	return 0;
+}
+
+static int q6voice_profile_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	unsigned int next = ucontrol->value.enumerated.item[0];
+
+	if (q6voice_get_profile(v) == next)
+		return 0;
+
+	return q6voice_set_profile(v, next) ? -EINVAL : 1;
+}
+
+static const struct snd_kcontrol_new q6voice_controls[] = {
+	SOC_ENUM_EXT("Q6Voice Profile", q6voice_profile_enum,
+		     q6voice_profile_get, q6voice_profile_put),
+};
 
 static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
 {
@@ -21,6 +60,21 @@ static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
 	}
 
 	return Q6VOICE_PATH_COUNT;
+}
+
+static int q6voice_dai_hw_params(struct snd_pcm_substream *substream,
+				 struct snd_pcm_hw_params *params,
+				 struct snd_soc_dai *dai)
+{
+	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
+	enum q6voice_path_type path = q6voice_get_path(dai->driver->id);
+
+	if (path == Q6VOICE_PATH_COUNT)
+		return -EINVAL;
+
+	q6voice_set_channels(v, path, substream->stream,
+			     params_channels(params));
+	return 0;
 }
 
 static int q6voice_dai_prepare(struct snd_pcm_substream *substream,
@@ -52,6 +106,7 @@ static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
 }
 
 static struct snd_soc_dai_ops q6voice_dai_ops = {
+	.hw_params = q6voice_dai_hw_params,
 	.prepare = q6voice_dai_prepare,
 	.shutdown = q6voice_dai_shutdown,
 };
@@ -87,20 +142,20 @@ static struct snd_soc_dai_driver q6voice_dais[] = {
 		.playback = {
 			.stream_name =	"VOICEMMODE1 Playback",
 			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
-			.rates =	SNDRV_PCM_RATE_8000,
+			.rates =	SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
 			.rate_min =	8000,
-			.rate_max =	8000,
+			.rate_max =	16000,
 			.channels_min =	1,
 			.channels_max =	1,
 		},
 		.capture = {
 			.stream_name =	"VOICEMMODE1 Capture",
 			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
-			.rates =	SNDRV_PCM_RATE_8000,
+			.rates =	SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
 			.rate_min =	8000,
-			.rate_max =	8000,
+			.rate_max =	16000,
 			.channels_min =	1,
-			.channels_max =	1,
+			.channels_max =	2,
 		},
 		.ops = &q6voice_dai_ops,
 	},
@@ -215,6 +270,8 @@ static const struct snd_kcontrol_new voicemmode1_tx_mixer_controls[] = {
 		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
 	SOC_SINGLE_EXT("SLIMBUS_0_TX", SLIMBUS_0_TX, VOICEMMODE1, 1, 0,
 		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
+	SOC_SINGLE_EXT("SLIMBUS_7_TX", SLIMBUS_7_TX, VOICEMMODE1, 1, 0,
+		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
 };
 
 static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
@@ -252,6 +309,13 @@ static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
 };
 
+static const struct snd_kcontrol_new slimbus_7_rx_mixer_controls[] = {
+	SOC_SINGLE_EXT("CS-Voice", SLIMBUS_7_RX, CS_VOICE, 1, 0,
+		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
+	SOC_SINGLE_EXT("VoiceMMode1", SLIMBUS_7_RX, VOICEMMODE1, 1, 0,
+		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
+};
+
 static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("CS-VOICE_DL1", "CS-VOICE Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("CS-VOICE_UL1", "CS-VOICE Capture", 0, SND_SOC_NOPM, 0, 0),
@@ -278,6 +342,9 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("QUIN_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
 			   quinary_mi2s_rx_mixer_controls,
 			   ARRAY_SIZE(quinary_mi2s_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("SLIMBUS_7_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
+			   slimbus_7_rx_mixer_controls,
+			   ARRAY_SIZE(slimbus_7_rx_mixer_controls)),
 };
 
 static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
@@ -293,6 +360,7 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "VoiceMMode1 Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
 	{ "VoiceMMode1 Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
 	{ "VoiceMMode1 Capture Mixer",	"SLIMBUS_0_TX",	"SLIMBUS_0_TX" },
+	{ "VoiceMMode1 Capture Mixer",	"SLIMBUS_7_TX",	"SLIMBUS_7_TX" },
 	{ "VOICEMMODE1_UL1",		NULL,		"VoiceMMode1 Capture Mixer" },
 
 	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
@@ -300,17 +368,20 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "TERT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "QUAT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "QUIN_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+	{ "SLIMBUS_7_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "PRI_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "SEC_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "TERT_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "QUAT_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "QUIN_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+	{ "SLIMBUS_7_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 
 	{ "PRI_MI2S_RX",		NULL,		"PRI_MI2S_RX Voice Mixer" },
 	{ "SEC_MI2S_RX",		NULL,		"SEC_MI2S_RX Voice Mixer" },
 	{ "TERT_MI2S_RX",		NULL,		"TERT_MI2S_RX Voice Mixer" },
 	{ "QUAT_MI2S_RX",		NULL,		"QUAT_MI2S_RX Voice Mixer" },
 	{ "QUIN_MI2S_RX",		NULL,		"QUIN_MI2S_RX Voice Mixer" },
+	{ "SLIMBUS_7_RX",		NULL,		"SLIMBUS_7_RX Voice Mixer" },
 };
 
 static unsigned int q6voice_reg_read(struct snd_soc_component *component,
@@ -330,6 +401,8 @@ static int q6voice_reg_write(struct snd_soc_component *component,
 static const struct snd_soc_component_driver q6voice_dai_component = {
 	.name = DRV_NAME,
 	.open = q6voice_dai_open,
+	.controls = q6voice_controls,
+	.num_controls = ARRAY_SIZE(q6voice_controls),
 
 	.dapm_widgets = q6voice_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(q6voice_dapm_widgets),

@@ -10,7 +10,7 @@
 
 #define APRV2_IBASIC_CMD_DESTROY_SESSION	0x0001003C
 
-#define TIMEOUT_MS	300
+#define TIMEOUT_MS	1000
 
 struct q6voice_service {
 	struct apr_device *adev;
@@ -92,6 +92,7 @@ void q6voice_common_remove(struct apr_device *adev)
 
 		spin_lock(&s->lock);
 		s->expected_opcode = 0;
+		s->expected_rsp_opcode = 0;
 		spin_unlock(&s->lock);
 		wake_up(&s->wait);
 	}
@@ -214,6 +215,31 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
 
+	spin_lock_irqsave(&s->lock, flags);
+	if (s->expected_rsp_opcode &&
+	    data->hdr.opcode == s->expected_rsp_opcode) {
+		if (!data->payload || data->payload_size < sizeof(u32)) {
+			spin_unlock_irqrestore(&s->lock, flags);
+			return;
+		}
+		/* Service-level CVD responses such as VSS_IMEMORY_RSP_MAP use src_port 0. */
+		if (s->handle && data->hdr.src_port &&
+		    s->handle != data->hdr.src_port) {
+			spin_unlock_irqrestore(&s->lock, flags);
+			dev_warn(s->dev, "unexpected rsp %#x for session %#x (!= %#x)\n",
+				 data->hdr.opcode, data->hdr.src_port, s->handle);
+			return;
+		}
+		s->rsp_value = *(const u32 *)data->payload;
+		s->result = 0;
+		s->expected_opcode = 0;
+		s->expected_rsp_opcode = 0;
+		spin_unlock_irqrestore(&s->lock, flags);
+		wake_up(&s->wait);
+		return;
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+
 	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
 		return; /* Not handled here */
 
@@ -242,6 +268,7 @@ static void q6voice_session_callback(struct q6voice_session *s,
 
 	s->result = result->status;
 	s->expected_opcode = 0;
+	s->expected_rsp_opcode = 0;
 	spin_unlock_irqrestore(&s->lock, flags);
 
 	wake_up(&s->wait);
@@ -280,11 +307,12 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
 }
 EXPORT_SYMBOL_GPL(q6voice_common_callback);
 
-int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
+int q6voice_common_send_rsp(struct q6voice_session *s, struct apr_hdr *hdr,
+			    u32 rsp_opcode, u32 *rsp_val)
 {
 	struct q6voice_service *svc = s->svc;
 	unsigned long flags;
-	u32 result;
+	u32 result, value;
 	int ret;
 
 	hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
@@ -301,7 +329,9 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 
 	spin_lock(&s->lock);
 	s->expected_opcode = hdr->opcode;
+	s->expected_rsp_opcode = rsp_opcode;
 	s->result = 0;
+	s->rsp_value = 0;
 	spin_unlock(&s->lock);
 
 	ret = apr_send_pkt(svc->adev, (struct apr_pkt *)hdr);
@@ -309,6 +339,7 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 	if (ret < 0) {
 		spin_lock_irqsave(&s->lock, flags);
 		s->expected_opcode = 0;
+		s->expected_rsp_opcode = 0;
 		spin_unlock_irqrestore(&s->lock, flags);
 		return ret;
 	}
@@ -320,21 +351,32 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 	if (!ret) {
 		spin_lock_irqsave(&s->lock, flags);
 		s->expected_opcode = 0;
+		s->expected_rsp_opcode = 0;
 		spin_unlock_irqrestore(&s->lock, flags);
 		return -ETIMEDOUT;
 	}
 
 	spin_lock_irqsave(&s->lock, flags);
 	result = s->result;
+	value = s->rsp_value;
 	spin_unlock_irqrestore(&s->lock, flags);
 
 	if (result > 0) {
-		dev_err(s->dev, "command %#x failed with error %u\n",
+		dev_err(s->dev, "command %#x failed with error %#x\n",
 			hdr->opcode, result);
 		return -EIO;
 	}
 
+	if (rsp_val)
+		*rsp_val = value;
+
 	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_common_send_rsp);
+
+int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
+{
+	return q6voice_common_send_rsp(s, hdr, 0, NULL);
 }
 EXPORT_SYMBOL_GPL(q6voice_common_send);
 
