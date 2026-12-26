@@ -1864,21 +1864,86 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 	return wcd934x_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
 }
 
-static int wcd934x_stop_slim(struct wcd_slim_codec_dai_data *dai_data)
+static void wcd934x_slim_port_irq_set(struct wcd934x_codec *wcd,
+				      unsigned int port_mask, bool enable)
+{
+	unsigned int rx_mask = (port_mask >> WCD934X_RX_START) & 0xffff;
+	unsigned int tx_mask = port_mask & 0xffff;
+	unsigned int i, mask;
+
+	for (i = 0; i < 2; i++) {
+		mask = (rx_mask >> (8 * i)) & 0xff;
+		if (mask)
+			regmap_update_bits(wcd->if_regmap,
+					   WCD934X_SLIM_PGD_PORT_INT_EN0 + i,
+					   mask, enable ? mask : 0);
+
+		mask = (tx_mask >> (8 * i)) & 0xff;
+		if (mask)
+			regmap_update_bits(wcd->if_regmap,
+					   WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + i,
+					   mask, enable ? mask : 0);
+	}
+}
+
+static void wcd934x_slim_port_irq_clear(struct wcd934x_codec *wcd,
+					unsigned int port_mask)
+{
+	unsigned int rx_mask = (port_mask >> WCD934X_RX_START) & 0xffff;
+	unsigned int tx_mask = port_mask & 0xffff;
+	unsigned int i, mask;
+
+	for (i = 0; i < 2; i++) {
+		mask = (rx_mask >> (8 * i)) & 0xff;
+		if (mask)
+			regmap_write(wcd->if_regmap,
+				     WCD934X_SLIM_PGD_PORT_INT_CLR_RX_0 + i,
+				     mask);
+
+		mask = (tx_mask >> (8 * i)) & 0xff;
+		if (mask)
+			regmap_write(wcd->if_regmap,
+				     WCD934X_SLIM_PGD_PORT_INT_CLR_TX_0 + i,
+				     mask);
+	}
+}
+
+static int wcd934x_stop_slim(struct wcd934x_codec *wcd,
+			     struct wcd_slim_codec_dai_data *dai_data)
 {
 	int ret, unprepare_ret;
 
 	if (!dai_data->running)
 		return 0;
+
+	/*
+	 * Mask PGD port IRQs before removing channels and disconnecting ports
+	 * so expected teardown overflow/port-close events are not reported as
+	 * runtime errors, then clear the latched status bits.
+	 */
+	wcd934x_slim_port_irq_set(wcd, dai_data->sconfig.port_mask, false);
 	ret = slim_stream_disable(dai_data->sruntime);
 	unprepare_ret = slim_stream_unprepare(dai_data->sruntime);
+	wcd934x_slim_port_irq_clear(wcd, dai_data->sconfig.port_mask);
 	dai_data->running = false;
 	return ret ?: unprepare_ret;
 }
 
-static int wcd934x_free_slim(struct wcd_slim_codec_dai_data *dai_data)
+static int wcd934x_free_slim(struct wcd934x_codec *wcd,
+			     struct wcd_slim_codec_dai_data *dai_data)
 {
-	int ret = wcd934x_stop_slim(dai_data);
+	unsigned long port_mask = dai_data->sconfig.port_mask;
+	unsigned int port;
+	int ret = wcd934x_stop_slim(wcd, dai_data);
+
+	for_each_set_bit(port, &port_mask, 32) {
+		unsigned int reg = port >= WCD934X_RX_START ?
+				   WCD934X_SLIM_PGD_RX_PORT_CFG(port) :
+				   WCD934X_SLIM_PGD_TX_PORT_CFG(port);
+
+		regmap_write(wcd->if_regmap, reg, SLAVE_PORT_DISABLE);
+	}
+	dai_data->sconfig.port_mask = 0;
 
 	if (dai_data->sruntime) {
 		slim_stream_free(dai_data->sruntime);
@@ -1899,7 +1964,7 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 
 	dai_data = &wcd->dai[dai->id];
 
-	return wcd934x_free_slim(dai_data);
+	return wcd934x_free_slim(wcd, dai_data);
 }
 
 static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -1927,12 +1992,14 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 			slim_stream_unprepare(dai_data->sruntime);
 			return ret;
 		}
+		wcd934x_slim_port_irq_clear(wcd, cfg->port_mask);
+		wcd934x_slim_port_irq_set(wcd, cfg->port_mask, true);
 		dai_data->running = true;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		return wcd934x_stop_slim(dai_data);
+		return wcd934x_stop_slim(wcd, dai_data);
 	default:
 		break;
 	}
@@ -3082,7 +3149,7 @@ static void wcd934x_comp_remove(struct snd_soc_component *comp)
 
 	wcd934x_mbhc_deinit(comp);
 	for (i = 0; i < NUM_CODEC_DAIS; i++) {
-		ret = wcd934x_free_slim(&wcd->dai[i]);
+		ret = wcd934x_free_slim(wcd, &wcd->dai[i]);
 		if (ret)
 			dev_err(wcd->dev, "failed to stop SLIM stream %d: %d\n", i, ret);
 	}
@@ -4139,47 +4206,6 @@ static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 		       wcd934x_compander_get, wcd934x_compander_set),
 };
 
-static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
-					  struct snd_soc_component *component)
-{
-	int port_num = 0;
-	unsigned short reg = 0;
-	unsigned int val = 0;
-	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
-	struct wcd934x_slim_ch *ch;
-
-	list_for_each_entry(ch, &dai->slim_ch_list, list) {
-		if (ch->port >= WCD934X_RX_START) {
-			port_num = ch->port - WCD934X_RX_START;
-			reg = WCD934X_SLIM_PGD_PORT_INT_EN0 + (port_num / 8);
-		} else {
-			port_num = ch->port;
-			reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
-		}
-
-		regmap_read(wcd->if_regmap, reg, &val);
-		if (!(val & BIT(port_num % 8)))
-			regmap_write(wcd->if_regmap, reg,
-				     val | BIT(port_num % 8));
-	}
-}
-
-static int wcd934x_codec_enable_slim(struct snd_soc_dapm_widget *w,
-				     struct snd_kcontrol *kc, int event)
-{
-	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
-	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
-	struct wcd_slim_codec_dai_data *dai = &wcd->dai[w->shift];
-
-	switch (event) {
-	case SND_SOC_DAPM_POST_PMU:
-		wcd934x_codec_enable_int_port(dai, comp);
-		break;
-	}
-
-	return 0;
-}
-
 static void wcd934x_codec_hd2_control(struct snd_soc_component *component,
 				      u16 interp_idx, int event)
 {
@@ -5191,18 +5217,14 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("WDMA3_OUT"),
 	SND_SOC_DAPM_OUTPUT("MAD_CPE_OUT1"),
 	SND_SOC_DAPM_OUTPUT("MAD_CPE_OUT2"),
-	SND_SOC_DAPM_AIF_IN_E("AIF1 PB", "AIF1 Playback", 0, SND_SOC_NOPM,
-			      AIF1_PB, 0, wcd934x_codec_enable_slim,
-			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_AIF_IN_E("AIF2 PB", "AIF2 Playback", 0, SND_SOC_NOPM,
-			      AIF2_PB, 0, wcd934x_codec_enable_slim,
-			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_AIF_IN_E("AIF3 PB", "AIF3 Playback", 0, SND_SOC_NOPM,
-			      AIF3_PB, 0, wcd934x_codec_enable_slim,
-			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_AIF_IN_E("AIF4 PB", "AIF4 Playback", 0, SND_SOC_NOPM,
-			      AIF4_PB, 0, wcd934x_codec_enable_slim,
-			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_IN("AIF1 PB", "AIF1 Playback", 0, SND_SOC_NOPM,
+			    AIF1_PB, 0),
+	SND_SOC_DAPM_AIF_IN("AIF2 PB", "AIF2 Playback", 0, SND_SOC_NOPM,
+			    AIF2_PB, 0),
+	SND_SOC_DAPM_AIF_IN("AIF3 PB", "AIF3 Playback", 0, SND_SOC_NOPM,
+			    AIF3_PB, 0),
+	SND_SOC_DAPM_AIF_IN("AIF4 PB", "AIF4 Playback", 0, SND_SOC_NOPM,
+			    AIF4_PB, 0),
 
 	SND_SOC_DAPM_MUX("SLIM RX0 MUX", SND_SOC_NOPM, WCD934X_RX0, 0,
 			 &slim_rx_mux[WCD934X_RX0]),
@@ -5514,15 +5536,12 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 	SND_SOC_DAPM_INPUT("DMIC4 Pin"),
 	SND_SOC_DAPM_INPUT("DMIC5 Pin"),
 
-	SND_SOC_DAPM_AIF_OUT_E("AIF1 CAP", "AIF1 Capture", 0, SND_SOC_NOPM,
-			       AIF1_CAP, 0, wcd934x_codec_enable_slim,
-			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_AIF_OUT_E("AIF2 CAP", "AIF2 Capture", 0, SND_SOC_NOPM,
-			       AIF2_CAP, 0, wcd934x_codec_enable_slim,
-			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
-	SND_SOC_DAPM_AIF_OUT_E("AIF3 CAP", "AIF3 Capture", 0, SND_SOC_NOPM,
-			       AIF3_CAP, 0, wcd934x_codec_enable_slim,
-			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_OUT("AIF1 CAP", "AIF1 Capture", 0, SND_SOC_NOPM,
+			     AIF1_CAP, 0),
+	SND_SOC_DAPM_AIF_OUT("AIF2 CAP", "AIF2 Capture", 0, SND_SOC_NOPM,
+			     AIF2_CAP, 0),
+	SND_SOC_DAPM_AIF_OUT("AIF3 CAP", "AIF3 Capture", 0, SND_SOC_NOPM,
+			     AIF3_CAP, 0),
 
 	SND_SOC_DAPM_MIXER("SLIM TX0", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("SLIM TX1", SND_SOC_NOPM, 0, 0, NULL, 0),
