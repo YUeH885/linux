@@ -16,10 +16,16 @@ struct route_payload {
 };
 
 struct q6copp;
+struct q6copp *q6adm_open_ec(struct device *dev, int port_id, int ec_ref_port,
+			     int path, int rate, int channel_mode, int topology,
+			     int perf_mode, u16 bit_width, int app_type,
+			     int acdb_id, const u8 *channel_map);
 struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 			   int channel_mode, int topology, int perf_mode,
 			   u16 bit_width, int app_type, int acdb_id,
 			   const u8 *channel_map);
+int q6adm_set_pp_params(struct device *dev, struct q6copp *copp,
+			const void *data, size_t size);
 int q6adm_close(struct device *dev, struct q6copp *copp);
 int q6adm_get_copp_id(struct q6copp *copp);
 int q6adm_matrix_map(struct device *dev, int path,

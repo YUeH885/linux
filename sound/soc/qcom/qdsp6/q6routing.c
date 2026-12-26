@@ -22,6 +22,7 @@
 #include "q6afe.h"
 #include "q6asm.h"
 #include "q6adm.h"
+#include "q6core.h"
 #include "q6routing.h"
 #include "q6dsp-common.h"
 
@@ -382,7 +383,20 @@ struct msm_routing_data {
 	struct session_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
+	unsigned int tx_profile;
 };
+
+static const char * const q6routing_tx_profile_texts[] = {
+	"Unprocessed",
+	"Speaker ECNS",
+	"Handset ECNS",
+	"Camcorder NS",
+	"Stereo MBDRC",
+	"Headset ECNS",
+};
+
+static SOC_ENUM_SINGLE_EXT_DECL(q6routing_tx_profile_enum,
+				q6routing_tx_profile_texts);
 
 static struct msm_routing_data *routing_data;
 
@@ -407,15 +421,54 @@ static int q6routing_map_stream(struct msm_routing_data *data,
 		.num_copps = 1,
 		.session_id = stream_id,
 	};
+	struct q6core_cal_blob cal = {};
 	struct q6copp *copp;
+	int topology = NULL_COPP_TOPOLOGY;
+	int ec_ref_port = -1;
+	int channels = pdata->channels;
+	bool have_cal = false;
 	int copp_idx, ret;
 
-	copp = q6adm_open(data->dev, session->port_id, pdata->path_type,
-			  pdata->sample_rate, pdata->channels, NULL_COPP_TOPOLOGY,
-			  perf_mode, pdata->bits_per_sample, 0, 0,
-			  pdata->channel_map[0] ? pdata->channel_map : NULL);
-	if (IS_ERR(copp))
+	if (pdata->path_type == ADM_PATH_LIVE_REC &&
+	    session->port_id == SLIMBUS_0_TX &&
+	    data->tx_profile > 0) {
+		ret = q6core_cal_get(Q6CAL_KIND_ADM_TX, data->tx_profile, &cal);
+		if (!ret) {
+			topology = cal.topology_id;
+			if (cal.aux_id & BIT(0))
+				ec_ref_port = SECONDARY_MI2S_RX;
+			/* Single-mic topologies require a 1-channel COPP. */
+			if (!(cal.aux_id & BIT(1)))
+				channels = 1;
+			have_cal = true;
+		} else if (ret != -ENOENT && ret != -ENODEV) {
+			dev_warn(data->dev,
+				 "Q6ADM TX profile %u cal load failed (%d), using pass-through\n",
+				 data->tx_profile, ret);
+		}
+	}
+
+	copp = q6adm_open_ec(data->dev, session->port_id, ec_ref_port,
+			     pdata->path_type, pdata->sample_rate, channels,
+			     topology, perf_mode, pdata->bits_per_sample, 0, 0,
+			     pdata->channel_map[0] ? pdata->channel_map : NULL);
+	if (IS_ERR(copp)) {
+		if (have_cal)
+			q6core_cal_put(&cal);
 		return PTR_ERR(copp);
+	}
+
+	if (have_cal) {
+		ret = q6adm_set_pp_params(data->dev, copp, cal.data, cal.size);
+		q6core_cal_put(&cal);
+		if (ret < 0) {
+			dev_err(data->dev,
+				"Q6ADM TX profile %u set_pp_params failed: %d\n",
+				data->tx_profile, ret);
+			q6adm_close(data->dev, copp);
+			return ret;
+		}
+	}
 
 	copp_idx = q6adm_get_copp_id(copp);
 	payload.port_id[0] = session->port_id;
@@ -438,6 +491,64 @@ static int q6routing_map_stream(struct msm_routing_data *data,
 
 	return 0;
 }
+
+static int q6routing_tx_profile_get(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+
+	mutex_lock(&data->lock);
+	ucontrol->value.enumerated.item[0] = data->tx_profile;
+	mutex_unlock(&data->lock);
+
+	return 0;
+}
+
+static int q6routing_tx_profile_put(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+	unsigned int next = ucontrol->value.enumerated.item[0];
+	unsigned int old;
+	int i, ret;
+
+	if (next >= ARRAY_SIZE(q6routing_tx_profile_texts))
+		return -EINVAL;
+
+	mutex_lock(&data->lock);
+	if (data->tx_profile == next) {
+		mutex_unlock(&data->lock);
+		return 0;
+	}
+
+	old = data->tx_profile;
+	data->tx_profile = next;
+
+	for (i = 0; i < MAX_SESSIONS; i++) {
+		struct session_data *s = &data->sessions[i];
+
+		if (s->fedai_id >= 0 && s->port_id == SLIMBUS_0_TX &&
+		    data->port_data[SLIMBUS_0_TX].path_type == ADM_PATH_LIVE_REC) {
+			ret = q6routing_map_stream(data, s, i + 1,
+						   s->perf_mode);
+			if (ret < 0) {
+				data->tx_profile = old;
+				mutex_unlock(&data->lock);
+				return ret;
+			}
+		}
+	}
+
+	mutex_unlock(&data->lock);
+	return 1;
+}
+
+static const struct snd_kcontrol_new q6routing_controls[] = {
+	SOC_ENUM_EXT("Q6ADM TX Profile", q6routing_tx_profile_enum,
+		     q6routing_tx_profile_get, q6routing_tx_profile_put),
+};
 
 /**
  * q6routing_stream_open() - Register a new stream for route setup
@@ -1293,6 +1404,8 @@ static const struct snd_soc_component_driver msm_soc_routing_component = {
 	.probe = msm_routing_probe,
 	.name = DRV_NAME,
 	.hw_params = routing_hw_params,
+	.controls = q6routing_controls,
+	.num_controls = ARRAY_SIZE(q6routing_controls),
 	.dapm_widgets = msm_qdsp6_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(msm_qdsp6_widgets),
 	.dapm_routes = intercon,
@@ -1312,6 +1425,7 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	data->dev = dev;
+	data->tx_profile = 1; /* Speaker ECNS */
 
 	mutex_init(&data->lock);
 	dev_set_drvdata(dev, data);
