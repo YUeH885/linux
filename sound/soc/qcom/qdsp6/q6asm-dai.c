@@ -1351,6 +1351,11 @@ static int of_q6asm_parse_dai_data(struct device *dev,
 	return 0;
 }
 
+static void q6asm_dai_dma_unreg(void *dev)
+{
+	q6dsp_dma_unregister_device(dev);
+}
+
 static int q6asm_dai_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1373,6 +1378,11 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 		dev->bus_dma_limit = min_not_zero(dev->bus_dma_limit,
 						  DMA_BIT_MASK(32) - SZ_4K);
 	}
+
+	q6dsp_dma_register_device(dev, pdata->sid);
+	rc = devm_add_action_or_reset(dev, q6asm_dai_dma_unreg, dev);
+	if (rc)
+		return rc;
 
 	dev_set_drvdata(dev, pdata);
 

@@ -82,6 +82,7 @@ struct q6core {
 	u32 topology_response_token;
 	u32 topology_status;
 	const char *topology_name;
+	const char *cal_name;
 };
 
 static struct q6core *g_core;
@@ -467,6 +468,89 @@ release:
 }
 EXPORT_SYMBOL_GPL(q6core_register_topology);
 
+#define Q6CAL_MAGIC	0x43365141U /* "AQ6C" */
+#define Q6CAL_VERSION	1U
+
+int q6core_cal_get(enum q6core_cal_kind kind, u32 profile_id,
+		   struct q6core_cal_blob *out)
+{
+	const struct firmware *fw;
+	const u8 *data;
+	const char *cal_name;
+	struct device *dev;
+	u32 magic, version, count, i;
+	int ret;
+
+	memset(out, 0, sizeof(*out));
+
+	mutex_lock(&g_core_lock);
+	if (!g_core || !g_core->cal_name) {
+		mutex_unlock(&g_core_lock);
+		return -ENOENT;
+	}
+	cal_name = g_core->cal_name;
+	dev = get_device(&g_core->adev->dev);
+	mutex_unlock(&g_core_lock);
+
+	ret = request_firmware(&fw, cal_name, dev);
+	put_device(dev);
+	if (ret)
+		return ret;
+
+	if (fw->size < 16) {
+		ret = -EINVAL;
+		goto err_release;
+	}
+
+	data = fw->data;
+	magic = get_unaligned_le32(data);
+	version = get_unaligned_le32(data + 4);
+	count = get_unaligned_le32(data + 8);
+	if (magic != Q6CAL_MAGIC || version != Q6CAL_VERSION ||
+	    count > (fw->size - 16) / 24) {
+		ret = -EINVAL;
+		goto err_release;
+	}
+
+	for (i = 0; i < count; i++) {
+		size_t eoff = 16 + (size_t)i * 24;
+		u32 e_kind = get_unaligned_le32(data + eoff);
+		u32 e_prof = get_unaligned_le32(data + eoff + 4);
+		u32 e_topo = get_unaligned_le32(data + eoff + 8);
+		u32 e_aux = get_unaligned_le32(data + eoff + 12);
+		u32 e_off = get_unaligned_le32(data + eoff + 16);
+		u32 e_sz = get_unaligned_le32(data + eoff + 20);
+
+		if (e_kind != (u32)kind || e_prof != profile_id)
+			continue;
+		if (e_off > fw->size || e_sz > fw->size - e_off || (e_sz & 3)) {
+			ret = -EINVAL;
+			goto err_release;
+		}
+		out->topology_id = e_topo;
+		out->aux_id = e_aux;
+		out->data = data + e_off;
+		out->size = e_sz;
+		out->fw = fw;
+		return 0;
+	}
+
+	ret = -ENOENT;
+err_release:
+	release_firmware(fw);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6core_cal_get);
+
+void q6core_cal_put(struct q6core_cal_blob *blob)
+{
+	if (!blob)
+		return;
+	release_firmware(blob->fw);
+	memset(blob, 0, sizeof(*blob));
+}
+EXPORT_SYMBOL_GPL(q6core_cal_put);
+
 static int q6core_probe(struct apr_device *adev)
 {
 	struct q6core *core;
@@ -480,6 +564,8 @@ static int q6core_probe(struct apr_device *adev)
 	init_waitqueue_head(&core->wait);
 	of_property_read_string(adev->dev.of_node, "firmware-name",
 				&core->topology_name);
+	of_property_read_string(adev->dev.of_node, "cal-firmware-name",
+				&core->cal_name);
 	dev_set_drvdata(&adev->dev, core);
 	guard(mutex)(&g_core_lock);
 	g_core = core;

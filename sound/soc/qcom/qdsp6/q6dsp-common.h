@@ -4,6 +4,9 @@
 #define __Q6DSP_COMMON_H__
 
 #include <linux/kernel.h>
+#include <linux/types.h>
+
+struct device;
 
 #define PCM_MAX_NUM_CHANNEL  8
 #define PCM_CHANNEL_NULL 0
@@ -27,5 +30,10 @@ int q6dsp_map_channels(u8 ch_map[PCM_MAX_NUM_CHANNEL], int ch);
 int q6dsp_map_chmap(u8 ch_map[PCM_MAX_NUM_CHANNEL], unsigned int channels,
 		    const unsigned int *map);
 int q6dsp_get_channel_allocation(int channels);
+
+void q6dsp_dma_register_device(struct device *dev, int sid);
+void q6dsp_dma_unregister_device(struct device *dev);
+void *q6dsp_dma_alloc(size_t size, dma_addr_t *dma_addr, phys_addr_t *dsp_addr);
+void q6dsp_dma_free(size_t size, void *vaddr, dma_addr_t dma_addr);
 
 #endif /* __Q6DSP_COMMON_H__ */

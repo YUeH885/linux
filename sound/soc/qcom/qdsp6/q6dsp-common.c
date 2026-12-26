@@ -3,11 +3,76 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include "q6dsp-common.h"
+#include <linux/device.h>
+#include <linux/dma-mapping.h>
+#include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/string.h>
-#include <linux/errno.h>
 #include <sound/pcm.h>
+
+static DEFINE_MUTEX(q6dsp_dma_lock);
+static struct device *q6dsp_dma_dev;
+static int q6dsp_dma_sid = -1;
+
+void q6dsp_dma_register_device(struct device *dev, int sid)
+{
+	guard(mutex)(&q6dsp_dma_lock);
+	if (q6dsp_dma_dev)
+		put_device(q6dsp_dma_dev);
+	q6dsp_dma_dev = get_device(dev);
+	q6dsp_dma_sid = sid;
+}
+EXPORT_SYMBOL_GPL(q6dsp_dma_register_device);
+
+void q6dsp_dma_unregister_device(struct device *dev)
+{
+	guard(mutex)(&q6dsp_dma_lock);
+	if (q6dsp_dma_dev == dev) {
+		put_device(q6dsp_dma_dev);
+		q6dsp_dma_dev = NULL;
+		q6dsp_dma_sid = -1;
+	}
+}
+EXPORT_SYMBOL_GPL(q6dsp_dma_unregister_device);
+
+void *q6dsp_dma_alloc(size_t size, dma_addr_t *dma_addr, phys_addr_t *dsp_addr)
+{
+	size_t aligned = PAGE_ALIGN(size);
+	void *vaddr;
+
+	guard(mutex)(&q6dsp_dma_lock);
+	if (!q6dsp_dma_dev)
+		return NULL;
+
+	vaddr = dma_alloc_coherent(q6dsp_dma_dev, aligned, dma_addr, GFP_KERNEL);
+	if (!vaddr)
+		return NULL;
+
+	if (q6dsp_dma_sid < 0)
+		*dsp_addr = *dma_addr;
+	else
+		*dsp_addr = (phys_addr_t)*dma_addr | ((phys_addr_t)q6dsp_dma_sid << 32);
+
+	return vaddr;
+}
+EXPORT_SYMBOL_GPL(q6dsp_dma_alloc);
+
+void q6dsp_dma_free(size_t size, void *vaddr, dma_addr_t dma_addr)
+{
+	size_t aligned = PAGE_ALIGN(size);
+
+	if (!vaddr)
+		return;
+
+	guard(mutex)(&q6dsp_dma_lock);
+	if (!q6dsp_dma_dev)
+		return;
+
+	dma_free_coherent(q6dsp_dma_dev, aligned, vaddr, dma_addr);
+}
+EXPORT_SYMBOL_GPL(q6dsp_dma_free);
 
 int q6dsp_map_chmap(u8 ch_map[PCM_MAX_NUM_CHANNEL], unsigned int channels,
 		    const unsigned int *map)

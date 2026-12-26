@@ -2275,6 +2275,7 @@
 
 &q6core {
 	firmware-name = "Speaker_afe_custom_topology.bin";
+	cal-firmware-name = "alphaplus_q6cal.bin";
 };
 
 &qupv3_id_0 {
