@@ -23,6 +23,7 @@
 
 /* RTC_CTRL register bit fields */
 #define PM8xxx_RTC_ENABLE		BIT(7)
+#define PM8xxx_RTC_ABORT_ENABLE		BIT(0)
 #define PM8xxx_RTC_ALARM_CLEAR		BIT(0)
 #define PM8xxx_RTC_ALARM_ENABLE		BIT(7)
 
@@ -37,6 +38,8 @@
  * @alarm_ctrl2:	address of alarm control2 register
  * @alarm_rw:		base address of alarm read-write registers
  * @alarm_en:		alarm enable mask
+ * @alarm_abort_en:	alarm abort-enable mask on GEN2+ RTC alarm peripherals
+ * @alarm_clear_w1c:	true if alarm_ctrl2 clear bit is write-1-to-clear
  */
 struct pm8xxx_rtc_regs {
 	unsigned int ctrl;
@@ -46,6 +49,8 @@ struct pm8xxx_rtc_regs {
 	unsigned int alarm_ctrl2;
 	unsigned int alarm_rw;
 	unsigned int alarm_en;
+	unsigned int alarm_abort_en;
+	bool alarm_clear_w1c;
 };
 
 struct qcom_uefi_rtc_info {
@@ -496,8 +501,13 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 		return IRQ_NONE;
 
 	/* Clear alarm status */
-	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-				PM8xxx_RTC_ALARM_CLEAR, 0);
+	if (regs->alarm_clear_w1c)
+		rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+				       PM8xxx_RTC_ALARM_CLEAR,
+				       PM8xxx_RTC_ALARM_CLEAR);
+	else
+		rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+					PM8xxx_RTC_ALARM_CLEAR, 0);
 	if (rc)
 		return IRQ_NONE;
 
@@ -540,6 +550,8 @@ static const struct pm8xxx_rtc_regs pm8941_regs = {
 	.alarm_ctrl	= 0x6146,
 	.alarm_ctrl2	= 0x6148,
 	.alarm_en	= BIT(7),
+	.alarm_abort_en	= PM8xxx_RTC_ABORT_ENABLE,
+	.alarm_clear_w1c = true,
 };
 
 static const struct pm8xxx_rtc_regs pmk8350_regs = {
@@ -550,6 +562,8 @@ static const struct pm8xxx_rtc_regs pmk8350_regs = {
 	.alarm_ctrl	= 0x6246,
 	.alarm_ctrl2	= 0x6248,
 	.alarm_en	= BIT(7),
+	.alarm_abort_en	= PM8xxx_RTC_ABORT_ENABLE,
+	.alarm_clear_w1c = true,
 };
 
 static const struct of_device_id pm8xxx_id_table[] = {
@@ -641,6 +655,15 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	rtc_dd->rtc->range_max = U32_MAX;
 
 	if (rtc_dd->alarm_irq) {
+		if (rtc_dd->regs->alarm_abort_en) {
+			rc = regmap_update_bits(rtc_dd->regmap,
+						rtc_dd->regs->alarm_ctrl,
+						rtc_dd->regs->alarm_abort_en,
+						rtc_dd->regs->alarm_abort_en);
+			if (rc)
+				return rc;
+		}
+
 		rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->alarm_irq,
 						  pm8xxx_alarm_trigger,
 						  IRQF_TRIGGER_RISING,
