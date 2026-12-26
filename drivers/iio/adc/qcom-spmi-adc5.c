@@ -14,6 +14,7 @@
 #include <linux/log2.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
 #include <linux/property.h>
@@ -66,6 +67,10 @@
 #define ADC5_USR_IBAT_DATA0			0x52
 
 #define ADC5_USR_IBAT_DATA1			0x53
+
+#define ADC5_USR_PBUS_WRITE_SYNC_CTL		0xe4
+#define ADC5_USR_SW_CLK_REQ			BIT(2)
+#define ADC5_USR_SW_CLK_REQ_MODE		BIT(1)
 
 #define ADC_CHANNEL_OFFSET			0x8
 #define ADC_CHANNEL_MASK			GENMASK(7, 0)
@@ -952,6 +957,20 @@ static int adc5_probe(struct platform_device *pdev)
 	ret = adc5_get_fw_data(adc);
 	if (ret)
 		return ret;
+
+	/*
+	 * Match Qualcomm's PM8150B PSI (Kona SBL 0x31e4 = 0x06): keep PBUS
+	 * write-sync clock request asserted on ADC_FG1_USR to avoid write-sync
+	 * stalls on PM8150B's internal PBUS.
+	 */
+	if (adc->data == &adc5_data_pmic &&
+	    of_device_is_compatible(dev->parent->of_node, "qcom,pm8150b")) {
+		ret = regmap_write(adc->regmap,
+				   adc->base + ADC5_USR_PBUS_WRITE_SYNC_CTL,
+				   ADC5_USR_SW_CLK_REQ | ADC5_USR_SW_CLK_REQ_MODE);
+		if (ret && ret != -EPERM)
+			dev_warn(dev, "Failed to configure PBUS write sync: %d\n", ret);
+	}
 
 	irq_eoc = platform_get_irq(pdev, 0);
 	if (irq_eoc < 0) {
