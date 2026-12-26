@@ -829,17 +829,6 @@ static int pm8150b_fg_begin_sram_access(struct pm8150b_charger *chip)
 	return ret;
 }
 
-static int pm8150b_fg_end_sram_access(struct pm8150b_charger *chip, int ret)
-{
-	int release_ret = pm8150b_fg_release(chip);
-
-	cpu_latency_qos_update_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
-	pm_relax(chip->dev);
-	mutex_unlock(&chip->fg_lock);
-
-	return ret ?: release_ret;
-}
-
 static int pm8150b_fg_clear_dma_errors(struct pm8150b_charger *chip)
 {
 	unsigned int status;
@@ -855,10 +844,27 @@ static int pm8150b_fg_clear_dma_errors(struct pm8150b_charger *chip)
 					PM8150B_FG_DMA_CLEAR_LOG);
 		if (ret)
 			return ret;
+		/* FG MEM_IF runs at 200 kHz; hold CLEAR_LOG long enough to latch. */
+		usleep_range(15, 25);
 	}
 
 	return regmap_clear_bits(chip->regmap, PM8150B_FG_DMA_CTL,
 				 PM8150B_FG_DMA_CLEAR_LOG);
+}
+
+static int pm8150b_fg_end_sram_access(struct pm8150b_charger *chip, int ret)
+{
+	int release_ret;
+
+	if (ret)
+		pm8150b_fg_clear_dma_errors(chip);
+	release_ret = pm8150b_fg_release(chip);
+
+	cpu_latency_qos_update_request(&chip->fg_qos, PM_QOS_DEFAULT_VALUE);
+	pm_relax(chip->dev);
+	mutex_unlock(&chip->fg_lock);
+
+	return ret ?: release_ret;
 }
 
 static int pm8150b_fg_clear_ima_errors(struct pm8150b_charger *chip)
@@ -4668,6 +4674,12 @@ static irqreturn_t pm8150b_fg_mem_attn_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static irqreturn_t pm8150b_fg_dma_xcp_irq(int irq, void *data)
+{
+	/* Match downstream qpnp-fg-gen4: DMA errors are cleared synchronously. */
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t pm8150b_fg_mem_xcp_irq(int irq, void *data)
 {
 	struct pm8150b_charger *chip = data;
@@ -5058,7 +5070,7 @@ static int pm8150b_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(chip->dev, ret, "Failed to load battery profile\n");
 	}
-	ret = pm8150b_request_irq(pdev, "dma-xcp", pm8150b_fg_mem_xcp_irq, false);
+	ret = pm8150b_request_irq(pdev, "dma-xcp", pm8150b_fg_dma_xcp_irq, false);
 	if (ret)
 		return ret;
 
