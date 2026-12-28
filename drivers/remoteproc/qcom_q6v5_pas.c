@@ -438,6 +438,7 @@ static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
 	bool voted = false;
+	bool icc_voted = false;
 	int handover;
 	int dtb_ret;
 	int ret;
@@ -446,13 +447,19 @@ static int qcom_pas_stop(struct rproc *rproc)
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
-	/* The modem may have dropped its own CX, MSS and XO votes after a crash. */
+	/* Crashed subsystems drop their own proxy votes before TZ shutdown. */
 	if (pas->proxy_vote_shutdown) {
-		ret = qcom_pas_proxy_enable(pas);
-		if (ret)
-			dev_err(pas->dev, "failed to enable proxy votes for shutdown: %d\n", ret);
-		else
-			voted = true;
+		ret = icc_set_bw(pas->q6v5.path, 0, pas->q6v5.interconnect_peak_bw);
+		if (ret) {
+			dev_err(pas->dev, "failed to vote shutdown bandwidth: %d\n", ret);
+		} else {
+			icc_voted = true;
+			ret = qcom_pas_proxy_enable(pas);
+			if (ret)
+				dev_err(pas->dev, "failed to enable proxy votes for shutdown: %d\n", ret);
+			else
+				voted = true;
+		}
 	}
 
 	if (!pas->proxy_vote_shutdown || voted) {
@@ -463,6 +470,8 @@ static int qcom_pas_stop(struct rproc *rproc)
 
 	if (voted)
 		qcom_pas_proxy_disable(pas);
+	if (icc_voted)
+		icc_set_bw(pas->q6v5.path, 0, 0);
 
 	if (ret)
 		dev_err(pas->dev, "failed to shutdown: %d\n", ret);
@@ -1207,6 +1216,7 @@ static const struct qcom_pas_data sm8150_adsp_resource = {
 	.firmware_name = "adsp.mdt",
 	.pas_id = 1,
 	.auto_boot = true,
+	.proxy_vote_shutdown = true,
 	.proxy_pd_names = (char*[]){
 		"cx",
 		NULL
@@ -1215,6 +1225,7 @@ static const struct qcom_pas_data sm8150_adsp_resource = {
 	.ssr_name = "lpass",
 	.sysmon_name = "adsp",
 	.ssctl_id = 0x14,
+	.smem_host_id = 2,
 };
 
 static const struct qcom_pas_data sm8250_adsp_resource = {
@@ -1351,6 +1362,7 @@ static const struct qcom_pas_data sm8150_cdsp_resource = {
 	.firmware_name = "cdsp.mdt",
 	.pas_id = 18,
 	.auto_boot = true,
+	.proxy_vote_shutdown = true,
 	.proxy_pd_names = (char*[]){
 		"cx",
 		NULL
@@ -1359,6 +1371,7 @@ static const struct qcom_pas_data sm8150_cdsp_resource = {
 	.ssr_name = "cdsp",
 	.sysmon_name = "cdsp",
 	.ssctl_id = 0x17,
+	.smem_host_id = 5,
 	.tmd_instance_id = 0x43,
 	.tmd_name = cdsp_tmd_name,
 	.num_tmd = ARRAY_SIZE(cdsp_tmd_name),
@@ -1542,6 +1555,7 @@ static const struct qcom_pas_data sm8150_mpss_resource = {
 	.ssr_name = "mpss",
 	.sysmon_name = "modem",
 	.ssctl_id = 0x12,
+	.smem_host_id = 1,
 	.tmd_instance_id = 0x0,
 	.tmd_name = modem_tmd_name,
 	.num_tmd = ARRAY_SIZE(modem_tmd_name),
@@ -1590,6 +1604,24 @@ static const struct qcom_pas_data sdm845_slpi_resource_init = {
 	.ssr_name = "dsps",
 	.sysmon_name = "slpi",
 	.ssctl_id = 0x16,
+};
+
+static const struct qcom_pas_data sm8150_slpi_resource = {
+	.crash_reason_smem = 424,
+	.firmware_name = "slpi.mdt",
+	.pas_id = 12,
+	.auto_boot = true,
+	.proxy_vote_shutdown = true,
+	.proxy_pd_names = (char*[]){
+		"lcx",
+		"lmx",
+		NULL
+	},
+	.load_state = "slpi",
+	.ssr_name = "dsps",
+	.sysmon_name = "slpi",
+	.ssctl_id = 0x16,
+	.smem_host_id = 3,
 };
 
 static const struct qcom_pas_data wcss_resource_init = {
@@ -2118,7 +2150,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource },
 	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource },
 	{ .compatible = "qcom,sm8150-mpss-pas", .data = &sm8150_mpss_resource },
-	{ .compatible = "qcom,sm8150-slpi-pas", .data = &sdm845_slpi_resource_init },
+	{ .compatible = "qcom,sm8150-slpi-pas", .data = &sm8150_slpi_resource },
 	{ .compatible = "qcom,sm8250-adsp-pas", .data = &sm8250_adsp_resource },
 	{ .compatible = "qcom,sm8250-cdsp-pas", .data = &sm8250_cdsp_resource },
 	{ .compatible = "qcom,sm8250-slpi-pas", .data = &sdm845_slpi_resource_init },
