@@ -156,6 +156,22 @@ static int wcd934x_bring_up(struct wcd934x_ddata *ddata)
 	return 0;
 }
 
+static void wcd934x_slim_status_down(struct slim_device *sdev)
+{
+	struct device *dev = &sdev->dev;
+	struct wcd934x_ddata *ddata = dev_get_drvdata(dev);
+
+	mfd_remove_devices(dev);
+	if (ddata->irq_data) {
+		devm_regmap_del_irq_chip(dev, ddata->irq, ddata->irq_data);
+		ddata->irq_data = NULL;
+	}
+	if (ddata->regmap) {
+		regmap_exit(ddata->regmap);
+		ddata->regmap = NULL;
+	}
+}
+
 static int wcd934x_slim_status_up(struct slim_device *sdev)
 {
 	struct device *dev = &sdev->dev;
@@ -167,14 +183,16 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 
 	ddata->regmap = regmap_init_slimbus(sdev, &wcd934x_regmap_config);
 	if (IS_ERR(ddata->regmap)) {
+		ret = PTR_ERR(ddata->regmap);
+		ddata->regmap = NULL;
 		dev_err(dev, "Error allocating slim regmap\n");
-		return PTR_ERR(ddata->regmap);
+		return ret;
 	}
 
 	ret = wcd934x_bring_up(ddata);
 	if (ret) {
 		dev_err(dev, "Failed to bring up WCD934X: err = %d\n", ret);
-		return ret;
+		goto err_exit_regmap;
 	}
 
 	ret = devm_regmap_add_irq_chip(dev, ddata->regmap, ddata->irq,
@@ -183,14 +201,14 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 				       &ddata->irq_data);
 	if (ret) {
 		dev_err(dev, "Failed to add IRQ chip: err = %d\n", ret);
-		return ret;
+		goto err_exit_regmap;
 	}
 
 	ret = mfd_add_devices(dev, PLATFORM_DEVID_AUTO, wcd934x_devices,
 			      ARRAY_SIZE(wcd934x_devices), NULL, 0, NULL);
 	if (ret) {
 		dev_err(dev, "Failed to add child devices: err = %d\n", ret);
-		return ret;
+		goto err_del_irq;
 	}
 
 	swr = of_get_compatible_child(dev->of_node, wcd934x_soundwire.of_compatible);
@@ -198,13 +216,22 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 		ret = mfd_add_devices(dev, PLATFORM_DEVID_AUTO, &wcd934x_soundwire,
 				      1, NULL, 0, NULL);
 		if (ret) {
-			mfd_remove_devices(dev);
 			dev_err(dev, "Failed to add SoundWire child: err = %d\n", ret);
-			return ret;
+			goto err_remove_mfd;
 		}
 	}
 
 	return 0;
+
+err_remove_mfd:
+	mfd_remove_devices(dev);
+err_del_irq:
+	devm_regmap_del_irq_chip(dev, ddata->irq, ddata->irq_data);
+	ddata->irq_data = NULL;
+err_exit_regmap:
+	regmap_exit(ddata->regmap);
+	ddata->regmap = NULL;
+	return ret;
 }
 
 static int wcd934x_slim_status(struct slim_device *sdev,
@@ -214,7 +241,7 @@ static int wcd934x_slim_status(struct slim_device *sdev,
 	case SLIM_DEVICE_STATUS_UP:
 		return wcd934x_slim_status_up(sdev);
 	case SLIM_DEVICE_STATUS_DOWN:
-		mfd_remove_devices(&sdev->dev);
+		wcd934x_slim_status_down(sdev);
 		break;
 	default:
 		return -EINVAL;
@@ -256,7 +283,7 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	ddata->supplies[3].supply = "vdd-rx";
 	ddata->supplies[4].supply = "vdd-io";
 
-	ret = regulator_bulk_get(dev, WCD934X_MAX_SUPPLY, ddata->supplies);
+	ret = devm_regulator_bulk_get(dev, WCD934X_MAX_SUPPLY, ddata->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get supplies\n");
 
@@ -294,8 +321,8 @@ static void wcd934x_slim_remove(struct slim_device *sdev)
 {
 	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
 
+	wcd934x_slim_status_down(sdev);
 	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
-	mfd_remove_devices(&sdev->dev);
 }
 
 static const struct slim_device_id wcd934x_slim_id[] = {
