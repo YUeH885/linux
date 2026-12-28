@@ -333,12 +333,58 @@ static void memcomp_kunit_rollback_and_private_id(struct kunit *test)
 	folio_put(folio);
 }
 
+static void memcomp_kunit_incompressible_lazyfree(struct kunit *test)
+{
+	struct folio *src, *dst;
+
+	src = folio_alloc(GFP_KERNEL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	dst = folio_alloc(GFP_KERNEL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+
+	__folio_set_locked(src);
+	__folio_set_locked(dst);
+	__folio_set_swapbacked(src);
+	src->mapping = (struct address_space *)FOLIO_MAPPING_ANON;
+
+	folio_set_incompressible(src, 0x12345678U);
+	KUNIT_EXPECT_TRUE(test, folio_test_incompressible(src));
+	KUNIT_EXPECT_FALSE(test, folio_has_attached_private(src));
+	KUNIT_EXPECT_FALSE(test, folio_needs_release(src));
+
+	/*
+	 * Simulate MADV_FREE clearing PG_swapbacked while an incompressible
+	 * mark remains in folio->swap (which aliases folio->private).
+	 */
+	folio_clear_swapbacked(src);
+	KUNIT_EXPECT_TRUE(test, folio_test_lazyfree(src));
+	KUNIT_EXPECT_TRUE(test, folio_test_private(src));
+	KUNIT_EXPECT_FALSE(test, folio_has_attached_private(src));
+	KUNIT_EXPECT_FALSE(test, folio_needs_release(src));
+	KUNIT_EXPECT_TRUE(test, filemap_release_folio(src, GFP_KERNEL));
+
+	/* Verify migration rollback clears a copied incompressible mark. */
+	__folio_set_swapbacked(src);
+	KUNIT_EXPECT_EQ(test, mc16_migrate_folio(dst, src), 1);
+	KUNIT_EXPECT_TRUE(test, memcomp_entry_is_mark(dst->swap));
+	mc16_migrate_folio_rollback(dst, src);
+	KUNIT_EXPECT_EQ(test, dst->swap.val, 0UL);
+
+	folio_clear_incompressible(src);
+	src->mapping = NULL;
+	folio_unlock(dst);
+	folio_put(dst);
+	folio_unlock(src);
+	folio_put(src);
+}
+
 static struct kunit_case memcomp_kunit_cases[] = {
 	KUNIT_CASE(memcomp_kunit_format_softleaf),
 	KUNIT_CASE(memcomp_kunit_codec_zsmalloc_roundtrip),
 	KUNIT_CASE(memcomp_kunit_anon_lifecycle),
 	KUNIT_CASE(memcomp_kunit_shmem_cache_lifecycle),
 	KUNIT_CASE(memcomp_kunit_rollback_and_private_id),
+	KUNIT_CASE(memcomp_kunit_incompressible_lazyfree),
 	{}
 };
 

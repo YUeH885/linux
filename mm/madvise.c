@@ -664,7 +664,8 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
 
 bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings)
 {
-	if (!folio_test_swapcache(folio) && !folio_test_dirty(folio))
+	if (!folio_test_swapcache(folio) && !folio_test_dirty(folio) &&
+	    !folio_test_incompressible(folio))
 		return true;
 
 	if (folio_mapcount(folio) != nr_mappings || !folio_trylock(folio))
@@ -685,6 +686,8 @@ bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings)
 		goto unlock;
 	if (folio_test_swapcache(folio) && !folio_free_swap(folio))
 		goto unlock;
+	if (folio_test_incompressible(folio))
+		folio_clear_incompressible(folio);
 
 	folio_clear_dirty(folio);
 	folio_unlock(folio);

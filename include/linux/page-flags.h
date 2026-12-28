@@ -1211,18 +1211,20 @@ static __always_inline void __ClearPageAnonExclusive(struct page *page)
 static inline bool folio_has_attached_private(const struct folio *folio)
 {
 	/*
-	 * Swapcache stores swp_entry_t in folio->swap, a union with
-	 * folio->private, and hugetlb stores its own flags in folio->private;
-	 * both are excluded.
+	 * Swapcache and memcomp incompressible marks store swp_entry_t in
+	 * folio->swap, a union with folio->private, and hugetlb stores its
+	 * own flags in folio->private; all are excluded.
 	 *
-	 * NOTE: For swapcache, folio->swap.val PG_swapcache are not set as
+	 * NOTE: For swapcache, folio->swap.val and PG_swapcache are not set as
 	 * a whole, so folio_test_swapcache() is not reliable to exclude
-	 * swapcache. Use folio_test_swapbacked() instead, since it remains set
-	 * when a folio is added to/removed from swapcache.
+	 * swapcache. Use folio_test_swapbacked() for shmem/swapcache, and
+	 * !folio_test_anon() so lazyfree anonymous folios (which clear
+	 * PG_swapbacked) are never mistaken for pagecache folios with
+	 * filesystem private data.
 	 */
 
 	return folio_test_private(folio) && !folio_test_swapbacked(folio) &&
-	       !folio_test_hugetlb(folio);
+	       !folio_test_hugetlb(folio) && !folio_test_anon(folio);
 }
 /**
  * folio_has_private - Determine if folio has private stuff

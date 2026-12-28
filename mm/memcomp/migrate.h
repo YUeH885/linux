@@ -74,8 +74,10 @@ static inline int mc16_migrate_folio(struct folio *dst, struct folio *src)
 		return 0;
 	swap = src->swap;
 	if (!folio_memcomp_reserved(src)) {
-		if (folio_test_incompressible(src))
+		if (folio_test_incompressible(src)) {
 			dst->swap = swap;
+			return 1;
+		}
 		return 0;
 	}
 	token = swp_offset(swap);
@@ -116,9 +118,9 @@ out:
 /*
  * Core migration failed after a successful handoff. Prefetch all available
  * guards, then restore owners in reverse order, skipping missing/nonmatching
- * members. Clear only a reserved destination mark, including
- * malformed ranges; an incompressible mark remains the core's responsibility.
- * Invalid lock callers retain the mark so they can retry while correctly held.
+ * members. Clear both copied incompressible marks and reserved destination
+ * entries, including malformed ranges. Invalid lock callers retain the mark
+ * so they can retry while correctly held.
  */
 static inline void
 mc16_migrate_folio_rollback(struct folio *dst, struct folio *src)
@@ -129,6 +131,10 @@ mc16_migrate_folio_rollback(struct folio *dst, struct folio *src)
 
 	if (src == dst || !folio_test_locked(src) || !folio_test_locked(dst))
 		return;
+	if (memcomp_entry_is_mark(dst->swap)) {
+		dst->swap.val = 0;
+		return;
+	}
 	if (!folio_memcomp_reserved(dst))
 		return;
 	token = swp_offset(dst->swap);
