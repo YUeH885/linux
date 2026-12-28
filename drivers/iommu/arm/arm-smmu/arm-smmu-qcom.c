@@ -182,6 +182,7 @@ static void qcom_adreno_smmu_set_prr_bit(const void *cookie, bool set)
 {
 	struct arm_smmu_domain *smmu_domain = (void *)cookie;
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	u32 reg = 0;
 	int ret;
@@ -196,6 +197,8 @@ static void qcom_adreno_smmu_set_prr_bit(const void *cookie, bool set)
 	reg &= ~GFX_ACTLR_PRR;
 	if (set)
 		reg |= FIELD_PREP(GFX_ACTLR_PRR, 1);
+	qsmmu->cb_actlr[cfg->cbndx] = reg;
+	set_bit(cfg->cbndx, qsmmu->cb_actlr_valid);
 	arm_smmu_cb_write(smmu, cfg->cbndx, ARM_SMMU_CB_ACTLR, reg);
 	pm_runtime_put_autosuspend(smmu->dev);
 }
@@ -339,15 +342,21 @@ static bool qcom_adreno_can_do_ttbr1(struct arm_smmu_device *smmu)
 static void qcom_smmu_set_actlr_dev(struct device *dev, struct arm_smmu_device *smmu, int cbndx,
 		const struct of_device_id *client_match)
 {
+	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
 	const struct of_device_id *match =
 			of_match_device(client_match, dev);
+	u32 actlr;
 
 	if (!match) {
+		clear_bit(cbndx, qsmmu->cb_actlr_valid);
 		dev_dbg(dev, "no ACTLR settings present\n");
 		return;
 	}
 
-	arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, (unsigned long)match->data);
+	actlr = (unsigned long)match->data;
+	qsmmu->cb_actlr[cbndx] = actlr;
+	set_bit(cbndx, qsmmu->cb_actlr_valid);
+	arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, actlr);
 }
 
 static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
@@ -395,6 +404,7 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	priv->set_prr_addr = NULL;
 
 	if (of_device_is_compatible(np, "qcom,smmu-500") &&
+	    !of_device_is_compatible(np, "qcom,sm8150-smmu-500") &&
 	    !of_device_is_compatible(np, "qcom,sm8250-smmu-500") &&
 	    of_device_is_compatible(np, "qcom,adreno-smmu")) {
 		priv->set_prr_bit = qcom_adreno_smmu_set_prr_bit;
@@ -648,6 +658,26 @@ static int qcom_smmu_def_domain_type(struct device *dev)
 	return match ? IOMMU_DOMAIN_IDENTITY : 0;
 }
 
+static int qcom_smmu_500_reset(struct arm_smmu_device *smmu)
+{
+	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+	unsigned int cbndx;
+	int ret;
+
+	ret = arm_mmu500_reset(smmu);
+	if (ret)
+		return ret;
+
+	/* Restore client ACTLR settings lost across SMMU power collapse. */
+	for_each_set_bit(cbndx, qsmmu->cb_actlr_valid, smmu->num_context_banks) {
+		if (smmu->cbs[cbndx].cfg)
+			arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR,
+					  qsmmu->cb_actlr[cbndx]);
+	}
+
+	return 0;
+}
+
 static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
 {
 	int ret;
@@ -679,7 +709,7 @@ static const struct arm_smmu_impl qcom_smmu_500_impl = {
 	.init_context = qcom_smmu_init_context,
 	.cfg_probe = qcom_smmu_cfg_probe,
 	.def_domain_type = qcom_smmu_def_domain_type,
-	.reset = arm_mmu500_reset,
+	.reset = qcom_smmu_500_reset,
 	.write_s2cr = qcom_smmu_write_s2cr,
 	.tlb_sync = qcom_smmu_tlb_sync,
 #ifdef CONFIG_ARM_SMMU_QCOM_DEBUG
@@ -714,7 +744,7 @@ static const struct arm_smmu_impl qcom_adreno_smmu_v2_impl = {
 static const struct arm_smmu_impl qcom_adreno_smmu_500_impl = {
 	.init_context = qcom_adreno_smmu_init_context,
 	.def_domain_type = qcom_smmu_def_domain_type,
-	.reset = arm_mmu500_reset,
+	.reset = qcom_smmu_500_reset,
 	.alloc_context_bank = qcom_adreno_smmu_alloc_context_bank,
 	.write_sctlr = qcom_adreno_smmu_write_sctlr,
 	.tlb_sync = qcom_smmu_tlb_sync,
@@ -744,10 +774,12 @@ static struct arm_smmu_device *qcom_smmu_create(struct arm_smmu_device *smmu,
 		return ERR_PTR(dev_err_probe(smmu->dev, -EPROBE_DEFER,
 			"qcom_scm not ready\n"));
 
-	qsmmu = devm_krealloc(smmu->dev, smmu, sizeof(*qsmmu), GFP_KERNEL);
+	qsmmu = devm_krealloc(smmu->dev, smmu, sizeof(*qsmmu),
+			      GFP_KERNEL | __GFP_ZERO);
 	if (!qsmmu)
 		return ERR_PTR(-ENOMEM);
 
+	bitmap_zero(qsmmu->cb_actlr_valid, ARM_SMMU_MAX_CBS);
 	qsmmu->smmu.impl = impl;
 	qsmmu->data = data;
 
