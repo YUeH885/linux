@@ -266,6 +266,19 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	return false;
 }
 
+static bool q6core_wait_adsp_ready_locked(struct q6core *core)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
+
+	for (;;) {
+		if (__q6core_is_adsp_ready(core))
+			return true;
+
+		if (!time_after(timeout, jiffies))
+			return false;
+	}
+}
+
 /**
  * q6core_get_svc_api_info() - Get version number of a service.
  *
@@ -285,9 +298,13 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 
 	mutex_lock(&g_core->lock);
 	if (!g_core->is_version_requested) {
-		if (q6core_get_fwk_versions(g_core) == -ENOTSUPP)
-			q6core_get_svc_versions(g_core);
-		g_core->is_version_requested = true;
+		/* During SSR, APR services can probe before AVCS is ready. */
+		if (q6core_wait_adsp_ready_locked(g_core)) {
+			if (q6core_get_fwk_versions(g_core) == -ENOTSUPP)
+				q6core_get_svc_versions(g_core);
+			if (g_core->fwk_version_supported || g_core->get_version_supported)
+				g_core->is_version_requested = true;
+		}
 	}
 
 	if (g_core->fwk_version_supported) {
@@ -331,27 +348,14 @@ EXPORT_SYMBOL_GPL(q6core_get_svc_api_info);
  */
 bool q6core_is_adsp_ready(void)
 {
-	unsigned long  timeout;
-	bool ret = false;
+	bool ret;
 
 	guard(mutex)(&g_core_lock);
 	if (!g_core)
 		return false;
 
 	mutex_lock(&g_core->lock);
-	timeout = jiffies + msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
-	for (;;) {
-		if (__q6core_is_adsp_ready(g_core)) {
-			ret = true;
-			break;
-		}
-
-		if (!time_after(timeout, jiffies)) {
-			ret = false;
-			break;
-		}
-	}
-
+	ret = q6core_wait_adsp_ready_locked(g_core);
 	mutex_unlock(&g_core->lock);
 	return ret;
 }

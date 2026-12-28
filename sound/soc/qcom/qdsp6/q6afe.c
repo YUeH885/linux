@@ -1532,6 +1532,24 @@ static int q6afe_tfadsp_send_inband(struct q6afe_port *port, const void *data,
 	return 0;
 }
 
+static const struct bus_type *q6afe_tfadsp_consumer_bus;
+
+static void q6afe_tfadsp_rescan_work_fn(struct work_struct *work)
+{
+	const struct bus_type *bus = READ_ONCE(q6afe_tfadsp_consumer_bus);
+	int ret;
+
+	if (!bus)
+		return;
+
+	ret = bus_rescan_devices(bus);
+	if (ret)
+		pr_warn("q6afe: failed to rescan %s bus after SSR: %d\n",
+			bus->name, ret);
+}
+
+static DECLARE_WORK(q6afe_tfadsp_rescan_work, q6afe_tfadsp_rescan_work_fn);
+
 struct q6afe_port *q6afe_tfadsp_get_port(struct device *dev, int dai_id)
 {
 	struct device_node *afe_np;
@@ -1577,6 +1595,8 @@ struct q6afe_port *q6afe_tfadsp_get_port(struct device *dev, int dai_id)
 		put_device(afe_dev);
 		return ERR_PTR(-EINVAL);
 	}
+	if (dev->bus)
+		WRITE_ONCE(q6afe_tfadsp_consumer_bus, dev->bus);
 
 	port = q6afe_port_get_from_afe(afe, dev, dai_id);
 	q6afe_put(afe);
@@ -2643,8 +2663,18 @@ static int q6afe_probe(struct apr_device *adev)
 		destroy_workqueue(afe->tfadsp_event_wq);
 		afe->tfadsp_event_wq = NULL;
 		q6afe_put(afe);
+		return ret;
 	}
-	return ret;
+
+	/*
+	 * External I2C consumers linked via DL_FLAG_AUTOREMOVE_CONSUMER are
+	 * unbound when the previous APR device is deleted on ADSP SSR; rescan
+	 * their bus asynchronously after q6afe_probe() releases device_lock.
+	 */
+	if (READ_ONCE(q6afe_tfadsp_consumer_bus))
+		schedule_work(&q6afe_tfadsp_rescan_work);
+
+	return 0;
 }
 
 static void q6afe_remove(struct apr_device *adev)
@@ -2682,6 +2712,17 @@ static struct apr_driver qcom_q6afe_driver = {
 	},
 };
 
-module_apr_driver(qcom_q6afe_driver);
+static int __init q6afe_init(void)
+{
+	return apr_driver_register(&qcom_q6afe_driver);
+}
+module_init(q6afe_init);
+
+static void __exit q6afe_exit(void)
+{
+	apr_driver_unregister(&qcom_q6afe_driver);
+	cancel_work_sync(&q6afe_tfadsp_rescan_work);
+}
+module_exit(q6afe_exit);
 MODULE_DESCRIPTION("Q6 Audio Front End");
 MODULE_LICENSE("GPL v2");
