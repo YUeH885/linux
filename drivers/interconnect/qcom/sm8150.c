@@ -1371,7 +1371,8 @@ static struct qcom_icc_bcm bcm_mm2 = {
 
 static struct qcom_icc_bcm bcm_sh3 = {
 	.name = "SH3",
-	.keepalive = false,
+	/* Keep GPU/APPS SMMU TCU table-walk ports alive after icc_sync_state(). */
+	.keepalive = true,
 	.num_nodes = 2,
 	.nodes = { &acm_gpu_tcu, &acm_sys_tcu },
 };
