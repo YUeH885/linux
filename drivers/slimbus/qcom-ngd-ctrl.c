@@ -486,7 +486,7 @@ static int qcom_slim_qmi_init(struct qcom_slim_ngd_ctrl *ctrl,
 	else
 		req.mode = SLIMBUS_MODE_MASTER_V01;
 
-	ctrl->qmi.handle = handle;
+	WRITE_ONCE(ctrl->qmi.handle, handle);
 
 	rc = qcom_slim_qmi_send_select_inst_req(ctrl, &req);
 	if (rc) {
@@ -497,7 +497,7 @@ static int qcom_slim_qmi_init(struct qcom_slim_ngd_ctrl *ctrl,
 	return 0;
 
 qmi_select_instance_failed:
-	ctrl->qmi.handle = NULL;
+	WRITE_ONCE(ctrl->qmi.handle, NULL);
 qmi_connect_to_service_failed:
 	qmi_handle_release(handle);
 qmi_handle_init_failed:
@@ -507,12 +507,14 @@ qmi_handle_init_failed:
 
 static void qcom_slim_qmi_exit(struct qcom_slim_ngd_ctrl *ctrl)
 {
-	if (!ctrl->qmi.handle)
+	struct qmi_handle *handle = ctrl->qmi.handle;
+
+	if (!handle)
 		return;
 
-	qmi_handle_release(ctrl->qmi.handle);
-	devm_kfree(ctrl->dev, ctrl->qmi.handle);
-	ctrl->qmi.handle = NULL;
+	WRITE_ONCE(ctrl->qmi.handle, NULL);
+	qmi_handle_release(handle);
+	devm_kfree(ctrl->dev, handle);
 }
 
 static int qcom_slim_qmi_power_request(struct qcom_slim_ngd_ctrl *ctrl,
@@ -631,6 +633,9 @@ static void qcom_slim_ngd_rx_msgq_cb(void *args)
 {
 	struct qcom_slim_ngd_dma_desc *desc = args;
 	struct qcom_slim_ngd_ctrl *ctrl = desc->ctrl;
+
+	if (!READ_ONCE(ctrl->qmi.handle))
+		return;
 
 	qcom_slim_ngd_rx(ctrl, (u8 *)desc->base);
 	/* Add descriptor back to the queue */
@@ -751,9 +756,15 @@ rel_tx:
 	return ret;
 }
 
+static int qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl);
+
 static int qcom_slim_ngd_init_dma(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	int ret;
+
+	/* Release channels deferred from ADSP SSR now that LPASS clocks are back. */
+	if (ctrl->dma_rx_channel || ctrl->dma_tx_channel)
+		qcom_slim_ngd_exit_dma(ctrl);
 
 	ret = qcom_slim_ngd_init_rx_msgq(ctrl);
 	if (ret) {
@@ -774,7 +785,7 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 	void __iomem *base = ctrl->ngd->base;
 	u32 stat;
 
-	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
+	if (!READ_ONCE(ctrl->qmi.handle) || pm_runtime_suspended(ctrl->ctrl.dev)) {
 		dev_warn_once(ctrl->dev, "Interrupt received while suspended\n");
 		return IRQ_NONE;
 	}
@@ -822,6 +833,9 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		dev_err(ctrl->dev, "msg exceeds HW limit\n");
 		return -EINVAL;
 	}
+
+	if (!READ_ONCE(ctrl->qmi.handle) || !ctrl->dma_tx_channel)
+		return -ENODEV;
 
 	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
 	if (!pbuf) {
@@ -1576,10 +1590,16 @@ static void qcom_slim_ngd_down(struct qcom_slim_ngd_ctrl *ctrl)
 	if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
 		pm_runtime_get_noresume(ctrl->ctrl.dev);
 		ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+		/*
+		 * Drop QMI first so child teardown and callbacks cannot touch
+		 * LPASS SLIMbus/BAM MMIO while ADSP is down; BAM release is
+		 * deferred until LPASS clocks return on power-up.
+		 */
+		qcom_slim_qmi_exit(ctrl);
+		cancel_work_sync(&ctrl->m_work);
 		device_for_each_child(ctrl->ctrl.dev, NULL,
 				      qcom_slim_ngd_update_device_status);
 		qcom_slim_ngd_enable(ctrl, false);
-		qcom_slim_ngd_exit_dma(ctrl);
 	}
 	mutex_unlock(&ctrl->ssr_lock);
 }
@@ -1861,10 +1881,10 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret = 0;
 
-	qcom_slim_ngd_exit_dma(ctrl);
-	if (!ctrl->qmi.handle)
+	if (!READ_ONCE(ctrl->qmi.handle))
 		return 0;
 
+	qcom_slim_ngd_exit_dma(ctrl);
 	ret = qcom_slim_qmi_power_request(ctrl, false);
 	if (ret && ret != -EBUSY)
 		dev_info(ctrl->dev, "slim resource not idle:%d\n", ret);
