@@ -303,6 +303,7 @@ msm_gem_vma_map(struct drm_gpuva *vma, int prot, struct sg_table *sgt)
 {
 	struct msm_gem_vm *vm = to_msm_vm(vma->vm);
 	struct msm_gem_vma *msm_vma = to_msm_vma(vma);
+	struct msm_mmu_prealloc prealloc = {};
 	int ret;
 
 	if (GEM_WARN_ON(!vma->va.addr))
@@ -318,8 +319,24 @@ msm_gem_vma_map(struct drm_gpuva *vma, int prot, struct sg_table *sgt)
 	 * in that case we don't need to worry about recursion into
 	 * shrinker
 	 */
-	if (!vm->managed)
+	if (!vm->managed) {
+		/*
+		 * VM_BIND pagetables use the preallocated page table pool.
+		 * Populate a local pool before taking mmu_lock so re-mapping
+		 * evicted BOs during drm_gpuvm_validate() cannot hit a NULL
+		 * prealloc or sleep under mmu_lock.
+		 */
+		vm->mmu->funcs->prealloc_count(vm->mmu, &prealloc,
+					       vma->va.addr, vma->va.range);
+		ret = vm->mmu->funcs->prealloc_allocate(vm->mmu, &prealloc);
+		if (ret) {
+			msm_vma->mapped = false;
+			return ret;
+		}
+
 		mutex_lock(&vm->mmu_lock);
+		vm->mmu->prealloc = &prealloc;
+	}
 
 	/*
 	 * NOTE: if not using pgtable preallocation, we cannot hold
@@ -335,8 +352,11 @@ msm_gem_vma_map(struct drm_gpuva *vma, int prot, struct sg_table *sgt)
 		.prot = prot,
 	});
 
-	if (!vm->managed)
+	if (!vm->managed) {
+		vm->mmu->prealloc = NULL;
 		mutex_unlock(&vm->mmu_lock);
+		vm->mmu->funcs->prealloc_cleanup(vm->mmu, &prealloc);
+	}
 
 	if (ret)
 		msm_vma->mapped = false;
