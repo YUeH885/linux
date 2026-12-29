@@ -255,7 +255,9 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
  */
 static bool tcs_is_hw_idle(struct rsc_drv *drv, int tcs_id)
 {
-	return read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id) != 0;
+	/* HPG requires reading RSC_DRV_STATUS twice to avoid stale busy state. */
+	read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id);
+	return (read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id) & BIT(0)) != 0;
 }
 
 static bool tcs_group_is_hw_idle(struct rsc_drv *drv, int type)
@@ -381,6 +383,20 @@ static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
 	return NULL;
 }
 
+static void clear_req_from_tcs(struct rsc_drv *drv, int tcs_id)
+{
+	struct tcs_group *tcs;
+	int i;
+
+	for (i = 0; i < TCS_TYPE_NR; i++) {
+		tcs = &drv->tcs[i];
+		if (tcs->mask & BIT(tcs_id)) {
+			tcs->req[tcs_id - tcs->offset] = NULL;
+			return;
+		}
+	}
+}
+
 /**
  * __tcs_set_trigger() - Start xfer on a TCS or unset trigger on a borrowed TCS
  * @drv:     The controller.
@@ -502,6 +518,7 @@ skip:
 		/* Ensure MMIO clears land before marking the TCS idle. */
 		readl(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 		spin_lock(&drv->lock);
+		clear_req_from_tcs(drv, i);
 		clear_bit(i, drv->tcs_in_use);
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
@@ -551,8 +568,11 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 	if (!msg->is_read)
 		cmd_msgid |= CMD_MSGID_WRITE;
 
-	cmd_complete = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL],
-				    tcs_id);
+	if (msg->state == RPMH_ACTIVE_ONLY_STATE && cmd_id == 0)
+		cmd_complete = 0;
+	else
+		cmd_complete = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL],
+					    tcs_id);
 
 	for (i = 0, j = cmd_id; i < msg->num_cmds; i++, j++) {
 		cmd = &msg->cmds[i];
@@ -575,7 +595,8 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], tcs_id,
 		      cmd_complete);
-	cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
+	if (msg->state != RPMH_ACTIVE_ONLY_STATE || cmd_id != 0)
+		cmd_enable |= read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, cmd_enable);
 	read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
 }
@@ -731,6 +752,7 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 		 * cleaned from rpmh_flush() by invoking rpmh_rsc_invalidate()
 		 */
 		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], tcs_id, 0);
 		enable_tcs_irq(drv, tcs_id, true);
 	}
 	spin_unlock_irq(&drv->lock);
@@ -1134,7 +1156,7 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	struct device_node *dn = pdev->dev.of_node;
 	struct rsc_drv *drv;
 	char drv_id[10] = {0};
-	int ret, irq;
+	int ret, irq, m;
 	u32 solver_config;
 	u32 rsc_id;
 
@@ -1218,6 +1240,13 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 			if (ret)
 				return ret;
 		}
+	}
+
+	/* Clear stale bootloader state on ACTIVE TCSes before enabling IRQs */
+	for (m = drv->tcs[ACTIVE_TCS].offset;
+	     m < drv->tcs[ACTIVE_TCS].offset + drv->tcs[ACTIVE_TCS].num_tcs; m++) {
+		write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], m, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], m, 0);
 	}
 
 	/* Enable the active TCS to send requests immediately */
