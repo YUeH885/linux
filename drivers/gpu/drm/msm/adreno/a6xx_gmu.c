@@ -628,20 +628,20 @@ static int a6xx_rpmh_start(struct a6xx_gmu *gmu)
 	int ret;
 	u32 val;
 
-	if (!test_and_clear_bit(GMU_STATUS_PDC_SLEEP, &gmu->status))
+	if (!test_bit(GMU_STATUS_PDC_SLEEP, &gmu->status))
 		return 0;
 
 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, BIT(1));
 
 	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_RSCC_CONTROL_ACK, val,
-		val & (1 << 1), 100, 10000);
+		val & (1 << 1), 100, 100000);
 	if (ret) {
 		DRM_DEV_ERROR(gmu->dev, "Unable to power on the GPU RSC\n");
 		return ret;
 	}
 
 	ret = gmu_poll_timeout_rscc(gmu, REG_A6XX_RSCC_SEQ_BUSY_DRV0, val,
-		!val, 100, 10000);
+		!val, 100, 100000);
 
 	if (ret) {
 		DRM_DEV_ERROR(gmu->dev, "GPU RSC sequence stuck while waking up the GPU\n");
@@ -649,6 +649,7 @@ static int a6xx_rpmh_start(struct a6xx_gmu *gmu)
 	}
 
 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, 0);
+	clear_bit(GMU_STATUS_PDC_SLEEP, &gmu->status);
 
 	return 0;
 }
@@ -670,9 +671,12 @@ static void a6xx_rpmh_stop(struct a6xx_gmu *gmu)
 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, 1);
 
 	ret = gmu_poll_timeout_rscc(gmu, REG_A6XX_GPU_RSCC_RSC_STATUS0_DRV0,
-		val, val & bitmask, 100, 10000);
-	if (ret)
-		DRM_DEV_ERROR(gmu->dev, "Unable to power off the GPU RSC\n");
+		val, val & bitmask, 100, 100000);
+	if (ret) {
+		DRM_DEV_ERROR(gmu->dev,
+			      "Unable to power off the GPU RSC (status=%#x)\n", val);
+		return;
+	}
 
 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, 0);
 
@@ -1121,7 +1125,7 @@ static void a6xx_gmu_rpmh_off(struct a6xx_gmu *gmu)
 	gmu_poll_timeout_rscc(gmu, REG_A6XX_RSCC_TCS2_DRV0_STATUS + seqmem_off,
 		val, (val & 1), 100, 10000);
 	gmu_poll_timeout_rscc(gmu, REG_A6XX_RSCC_TCS3_DRV0_STATUS + seqmem_off,
-		val, (val & 1), 100, 1000);
+		val, (val & 1), 100, 10000);
 
 	if (!adreno_is_a740_family(adreno_gpu) && !adreno_is_a722(adreno_gpu) &&
 	    !adreno_is_a8xx(adreno_gpu))
