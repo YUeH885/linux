@@ -1335,7 +1335,12 @@ static struct qcom_icc_bcm bcm_sh0 = {
 
 static struct qcom_icc_bcm bcm_mm0 = {
 	.name = "MM0",
-	.keepalive = true,
+	/*
+	 * Do not force MM0 keepalive: display/video/camera vote MM0 directly,
+	 * and active-only keepalive toggles VCD 4 on every CXSD transition,
+	 * repeatedly invoking AOP's MMNOC workaround (QCTDD04214452).
+	 */
+	.keepalive = false,
 	.num_nodes = 1,
 	.nodes = { &qns_mem_noc_hf },
 };
