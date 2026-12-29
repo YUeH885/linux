@@ -4,9 +4,11 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/qcom/qcom_aoss.h>
 
 #include <dt-bindings/clock/qcom,gpucc-sm8150.h>
 
@@ -113,6 +115,8 @@ static struct clk_branch gpu_cc_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gpu_cc_ahb_clk",
+			/* Keep GPUCC AHB interface clocked while AOP accesses GPU_CX_GDSCR. */
+			.flags = CLK_IS_CRITICAL,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -219,14 +223,94 @@ static struct clk_branch gpu_cc_gx_gmu_clk = {
 	},
 };
 
-static struct gdsc gpu_cx_gdsc = {
-	.gdscr = 0x106c,
-	.gds_hw_ctrl = 0x1540,
-	.pd = {
-		.name = "gpu_cx_gdsc",
+#define GPU_CX_GDSCR_SW_COLLAPSE	BIT(0)
+#define GPU_CX_GDSCR_PWR_ON		BIT(31)
+
+struct sm8150_gpu_cx_gdsc {
+	struct gdsc gdsc;
+	struct qmp *qmp;
+};
+
+static int sm8150_gpu_cx_gdsc_enable(struct generic_pm_domain *domain)
+{
+	struct gdsc *sc = container_of(domain, struct gdsc, pd);
+	struct sm8150_gpu_cx_gdsc *cx = container_of(sc, struct sm8150_gpu_cx_gdsc, gdsc);
+	u32 gdscr = 0, hw_ctrl = 0;
+	int ret;
+
+	ret = regmap_read(sc->regmap, sc->gdscr, &gdscr);
+	if (ret)
+		return ret;
+
+	/*
+	 * SM8150 HW erratum QCTDD05325727: never clear SW_COLLAPSE directly from
+	 * APPS while GPU SHUB clock is active; ask AOP to gate SHUB first so the
+	 * GDSC reset does not inject bogus transactions onto GEMNoC/SHUB.
+	 */
+	if (gdscr & GPU_CX_GDSCR_SW_COLLAPSE) {
+		ret = qmp_send(cx->qmp, "{class: clock, res: gpu_noc_wa}");
+		if (ret)
+			return ret;
+		udelay(1);
+	}
+
+	ret = regmap_read_poll_timeout(sc->regmap, sc->gds_hw_ctrl, hw_ctrl,
+				       hw_ctrl & GPU_CX_GDSCR_PWR_ON, 1, 2000);
+	if (ret) {
+		regmap_read(sc->regmap, sc->gdscr, &gdscr);
+		pr_warn("%s: status stuck off (gdscr=%#x hw_ctrl=%#x)\n",
+			domain->name, gdscr, hw_ctrl);
+	}
+
+	return ret;
+}
+
+static int sm8150_gpu_cx_gdsc_disable(struct generic_pm_domain *domain)
+{
+	struct gdsc *sc = container_of(domain, struct gdsc, pd);
+	u32 hw_ctrl = 0;
+	int ret;
+
+	/*
+	 * SM8150 HW erratum QCTDD05325727: skip SW collapse on normal runtime
+	 * suspend (matching qcom,skip-disable) so AOP owns GPU_CX_GDSC collapse
+	 * and restore across SHUB power-collapse. Still allow explicit collapse
+	 * during GPU hang recovery (synced_poweroff).
+	 */
+	if (!domain->synced_poweroff)
+		return 0;
+
+	ret = regmap_update_bits(sc->regmap, sc->gdscr,
+				 GPU_CX_GDSCR_SW_COLLAPSE,
+				 GPU_CX_GDSCR_SW_COLLAPSE);
+	if (ret)
+		return ret;
+
+	udelay(1);
+	ret = regmap_read_poll_timeout(sc->regmap, sc->gds_hw_ctrl, hw_ctrl,
+				       !(hw_ctrl & GPU_CX_GDSCR_PWR_ON), 1, 2000);
+	if (ret)
+		pr_warn("%s: status stuck on (hw_ctrl=%#x)\n", domain->name, hw_ctrl);
+
+	return ret;
+}
+
+static void sm8150_gpu_cc_qmp_put(void *data)
+{
+	qmp_put(data);
+}
+
+static struct sm8150_gpu_cx_gdsc gpu_cx_gdsc = {
+	.gdsc = {
+		.gdscr = 0x106c,
+		.gds_hw_ctrl = 0x1540,
+		.clk_dis_wait_val = 8,
+		.pd = {
+			.name = "gpu_cx_gdsc",
+		},
+		.pwrsts = PWRSTS_OFF_ON,
+		.flags = VOTABLE,
 	},
-	.pwrsts = PWRSTS_OFF_ON,
-	.flags = VOTABLE,
 };
 
 static struct gdsc gpu_gx_gdsc = {
@@ -262,7 +346,7 @@ static const struct qcom_reset_map gpu_cc_sm8150_resets[] = {
 };
 
 static struct gdsc *gpu_cc_sm8150_gdscs[] = {
-	[GPU_CX_GDSC] = &gpu_cx_gdsc,
+	[GPU_CX_GDSC] = &gpu_cx_gdsc.gdsc,
 	[GPU_GX_GDSC] = &gpu_gx_gdsc,
 };
 
@@ -294,6 +378,20 @@ MODULE_DEVICE_TABLE(of, gpu_cc_sm8150_match_table);
 static int gpu_cc_sm8150_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
+	struct qmp *qmp;
+	int ret;
+
+	qmp = qmp_get(&pdev->dev);
+	if (IS_ERR(qmp)) {
+		if (PTR_ERR(qmp) != -ENODEV)
+			return PTR_ERR(qmp);
+		qmp = NULL;
+	} else {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       sm8150_gpu_cc_qmp_put, qmp);
+		if (ret)
+			return ret;
+	}
 
 	regmap = qcom_cc_map(pdev, &gpu_cc_sm8150_desc);
 	if (IS_ERR(regmap))
@@ -301,6 +399,12 @@ static int gpu_cc_sm8150_probe(struct platform_device *pdev)
 
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,sc8180x-gpucc"))
 		gpu_cc_gmu_clk_src.freq_tbl = ftbl_gpu_cc_gmu_clk_src_sc8180x;
+
+	if (qmp) {
+		gpu_cx_gdsc.qmp = qmp;
+		gpu_cx_gdsc.gdsc.pd.power_on = sm8150_gpu_cx_gdsc_enable;
+		gpu_cx_gdsc.gdsc.pd.power_off = sm8150_gpu_cx_gdsc_disable;
+	}
 
 	clk_trion_pll_configure(&gpu_cc_pll1, regmap, &gpu_cc_pll1_config);
 
